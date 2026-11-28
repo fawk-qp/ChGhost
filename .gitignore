@@ -18,6 +18,14 @@ ml_pipeline/data/
 ml_pipeline/assets/
 ml_pipeline/__pycache__/
 ml_pipeline/.venv/
+ml/.venv/
+ml/data/
+ml/runs/
+ml/__pycache__/
+ml/tests/__pycache__/
+ml/.pytest_cache/
+ml/real_boards/*
+!ml/real_boards/manifest.example.json
 logs/
 models/*.onnx
 !models/pieces_48x48_tiny.onnx

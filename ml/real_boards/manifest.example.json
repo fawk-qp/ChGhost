@@ -1,0 +1,15 @@
+[
+  {
+    "image": "discord_board.png",
+    "fen": "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 2 4",
+    "flipped": false,
+    "source": "discord"
+  },
+  {
+    "image": "full_discord_window.png",
+    "fen": "8/8/8/8/8/8/P7/8",
+    "bbox": [420, 180, 1140, 900],
+    "flipped": true,
+    "source": "discord"
+  }
+]
