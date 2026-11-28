@@ -89,6 +89,116 @@ public class OnnxBoardRecognizerTests
     }
 
     [Fact]
+    public void ResolveModelPath_PrefersUniversal64x64_WhenBothModelsExist()
+    {
+        using var directory = new TemporaryDirectory();
+        string modelsDir = Path.Combine(directory.Path, "models");
+        Directory.CreateDirectory(modelsDir);
+        string tinyPath = Path.Combine(modelsDir, "pieces_48x48_tiny.onnx");
+        string universalPath = Path.Combine(modelsDir, "pieces_64x64_universal.onnx");
+        File.WriteAllBytes(tinyPath, [0x08, 0x01]);
+        File.WriteAllBytes(universalPath, [0x08, 0x01]);
+
+        string resolved = OnnxBoardRecognizer.ResolveModelPath(
+            OnnxBoardRecognizer.DefaultModelRelativePath, directory.Path);
+
+        Assert.Equal(universalPath, resolved);
+    }
+
+    [Fact]
+    public void ResolveModelPath_FallsBackToTiny48x48_WhenOnlyTinyExists()
+    {
+        using var directory = new TemporaryDirectory();
+        string modelsDir = Path.Combine(directory.Path, "models");
+        Directory.CreateDirectory(modelsDir);
+        string tinyPath = Path.Combine(modelsDir, "pieces_48x48_tiny.onnx");
+        File.WriteAllBytes(tinyPath, [0x08, 0x01]);
+
+        string resolved = OnnxBoardRecognizer.ResolveModelPath(
+            OnnxBoardRecognizer.DefaultModelRelativePath, directory.Path);
+
+        Assert.Equal(tinyPath, resolved);
+    }
+
+    [Fact]
+    public void ResolveModelPath_CustomExistingPathWinsOverUniversal()
+    {
+        using var directory = new TemporaryDirectory();
+        string modelsDir = Path.Combine(directory.Path, "models");
+        Directory.CreateDirectory(modelsDir);
+        string tinyPath = Path.Combine(modelsDir, "pieces_48x48_tiny.onnx");
+        string universalPath = Path.Combine(modelsDir, "pieces_64x64_universal.onnx");
+        string customPath = Path.Combine(directory.Path, "custom", "my_model.onnx");
+        Directory.CreateDirectory(Path.GetDirectoryName(customPath)!);
+        File.WriteAllBytes(tinyPath, [0x08, 0x01]);
+        File.WriteAllBytes(universalPath, [0x08, 0x01]);
+        File.WriteAllBytes(customPath, [0x08, 0x01]);
+
+        string resolved = OnnxBoardRecognizer.ResolveModelPath(customPath, directory.Path);
+
+        Assert.Equal(customPath, resolved);
+    }
+
+    [Fact]
+    public void ResolveModelPath_BlankConfiguredUsesUniversalThenTiny()
+    {
+        using var directory = new TemporaryDirectory();
+        string modelsDir = Path.Combine(directory.Path, "models");
+        Directory.CreateDirectory(modelsDir);
+        string tinyPath = Path.Combine(modelsDir, "pieces_48x48_tiny.onnx");
+        string universalPath = Path.Combine(modelsDir, "pieces_64x64_universal.onnx");
+        File.WriteAllBytes(tinyPath, [0x08, 0x01]);
+
+        string resolvedTinyOnly = OnnxBoardRecognizer.ResolveModelPath("  ", directory.Path);
+        Assert.Equal(tinyPath, resolvedTinyOnly);
+
+        File.WriteAllBytes(universalPath, [0x08, 0x01]);
+        string resolvedUniversal = OnnxBoardRecognizer.ResolveModelPath(null, directory.Path);
+        Assert.Equal(universalPath, resolvedUniversal);
+    }
+
+    [Fact]
+    public void ResolveModelPath_MissingEverythingReturnsDefaultPath()
+    {
+        using var directory = new TemporaryDirectory();
+
+        string resolved = OnnxBoardRecognizer.ResolveModelPath(
+            OnnxBoardRecognizer.DefaultModelRelativePath, directory.Path);
+
+        Assert.Equal(
+            Path.GetFullPath(Path.Combine(directory.Path, "models", "pieces_48x48_tiny.onnx")),
+            resolved);
+    }
+
+    [Theory]
+    [InlineData(48)]
+    [InlineData(64)]
+    public void ValidateModelMetadata_AcceptsStandardTileSizes(int tileSize)
+    {
+        OnnxBoardRecognizer.ValidateModelMetadata(
+            new[] { -1, 3, tileSize, tileSize }, typeof(float), "input",
+            new[] { -1, 13 }, typeof(float), "output",
+            out int actualTileSize, out bool fixedBatchOne);
+
+        Assert.Equal(tileSize, actualTileSize);
+        Assert.False(fixedBatchOne);
+    }
+
+    [Theory]
+    [InlineData(0.719, true)]
+    [InlineData(0.72, false)]
+    [InlineData(0.721, false)]
+    public void IsLowConfidence_UsesExclusiveThresholdBoundary(double meanConfidence, bool expectedLow)
+    {
+        var grid = CreateStartingGrid();
+        var result = new ChGhost.Core.Models.BoardRecognitionResult(
+            grid, new double[8, 8, 13], new double[8, 8], "fen",
+            meanConfidence: meanConfidence, minConfidence: meanConfidence);
+
+        Assert.Equal(expectedLow, OnnxBoardRecognizer.IsLowConfidence(result));
+    }
+
+    [Fact]
     public void ValidateModelMetadata_RejectsNonFloatInputElementType()
     {
         Assert.Throws<InvalidOperationException>(() =>
@@ -220,5 +330,17 @@ public class OnnxBoardRecognizerTests
         for (int c = 0; c < 8; c++)
             result[r, c] = source[7 - r, 7 - c];
         return result;
+    }
+
+    private sealed class TemporaryDirectory : IDisposable
+    {
+        public TemporaryDirectory()
+        {
+            Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path);
+        }
+
+        public string Path { get; }
+        public void Dispose() => Directory.Delete(Path, recursive: true);
     }
 }

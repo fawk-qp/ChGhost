@@ -4,8 +4,9 @@ ChGhost is a Windows x64 WPF educational chess overlay trainer for position anal
 
 ## Features
 
-- **ONNX vision**: `TinyChessPieceNet` 48x48 (~0.46 MB) with dirty-square gating and cached unchanged-frame results (`pieces_64x64.onnx` fallback supported, max tile size `256`).
-- **Board detection**: `BoardPresenceChecker` occlusion guard, `AutoBoardDetector`, and `playAsBlack` auto-detection with cache reprojection.
+- **ONNX vision**: `TinyChessPieceNet` 48x48 (~0.46 MB) with dirty-square gating and cached unchanged-frame results (max tile size `256`). Model resolution is automatic: an existing custom `OnnxModelPath` always wins; otherwise `models\pieces_64x64_universal.onnx` is preferred when present, falling back to `models\pieces_48x48_tiny.onnx` (legacy `pieces_64x64.onnx` supported). The loaded model file and its `tileSize` are logged at startup and on `Alt+M` switches, and the recognizer reloads live if the resolved model changes.
+- **Confidence Gate**: frames with `MeanConfidence < 0.72` are skipped; the style warning appears only after 3 consecutive low-confidence frames.
+- **Board detection**: `BoardPresenceChecker` occlusion guard, `AutoBoardDetector`, and `playAsBlack` auto-detection with cache reprojection. Window tracking is resilient to `Alt+Tab`: the bound target `HWND` is followed via `WindowBoardTracker` (Z-order occlusion check with a strict `>15%` union threshold, minimized/`-32000` coordinate guard, `HWND` loss detection), and `CaptureTargetWindowDirect` can capture the target window via `PrintWindow` even while covered.
 - **Engine**: asynchronous Stockfish UCI in a Job Object, FEN boundary validation, and idle auto-unload. In `FullStrength` mode (`true` by default), startup sets `UCI_LimitStrength = false`, `Skill Level = 20`, `Threads = Math.Clamp(Math.Max(1, ProcessorCount - 1), 1, 12)`, and `Hash >= 256` MB.
 - **Overlay**: `PerMonitorV2` DPI, click-through layered window, `WDA_EXCLUDEFROMCAPTURE`, `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, hidden from the taskbar; single closed `StreamGeometry` `Path` arrows mapped center-to-center via `OverlayCanvas.PointFromScreen` without vertical offset.
 - **Analysis modes**:
@@ -40,7 +41,7 @@ ChGhost is a Windows x64 WPF educational chess overlay trainer for position anal
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `RecognizerMode` | `Auto` | `Auto`, `Onnx`, or `Template` (also toggled live via `Alt + M`) |
-| `OnnxModelPath` | `models/pieces_48x48_tiny.onnx` | ONNX piece model path |
+| `OnnxModelPath` | `models/pieces_48x48_tiny.onnx` | ONNX piece model path; auto-upgrades to `models/pieces_64x64_universal.onnx` when present unless a custom existing path is set |
 | `EngineExecutablePath` | `stockfish.exe` | Stockfish UCI executable |
 | `EngineThreads` | `4` | Stockfish threads in Elo mode (`FullStrength` auto-scales `ProcessorCount - 1`, `1–12`) |
 | `EngineHashMb` | `64` | Stockfish hash size in MB for Elo mode (`FullStrength` enforces `>= 256`) |
@@ -66,11 +67,11 @@ dotnet test -c Release
 dotnet publish .\ChGhost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:SatelliteResourceLanguages=ru -o .\Release_Build
 ```
 
-`models\pieces_48x48_tiny.onnx` is copied to the output/publish directory by the project. Keep `stockfish.exe` next to `ChGhost.exe` or configure `EngineExecutablePath`. `Release_Build/` is gitignored.
+`models\pieces_48x48_tiny.onnx` is copied to the output/publish directory by the project; drop a trained `models\pieces_64x64_universal.onnx` next to it and it is picked up automatically. Keep `stockfish.exe` next to `ChGhost.exe` or configure `EngineExecutablePath`. `Release_Build/` is gitignored.
 
-## ML pipeline (Colab)
+## ML pipeline
 
-Training is intended for Google Colab GPU:
+The `ml/` folder contains a self-contained PyTorch/ONNX training pipeline for the universal 64x64 piece model — see [`ml/README.md`](ml/README.md) for dataset generation, training, export (`pieces_64x64_universal.onnx`), and self-test instructions. Training is intended for Google Colab GPU:
 
 ```bash
 python generate_dataset.py --tile-size 48

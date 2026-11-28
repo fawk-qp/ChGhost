@@ -17,7 +17,11 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
     private const int NumClasses = 13;
     private const float InvHalfByte = 1.0f / 127.5f;
 
-    // Порог среднего отличия пикселя (0..255) на клетке 64x64.
+    public const string DefaultModelRelativePath = "models/pieces_48x48_tiny.onnx";
+    public const string UniversalModelRelativePath = "models/pieces_64x64_universal.onnx";
+    public const string LegacyModelRelativePath = "models/pieces_64x64.onnx";
+
+    // Порог среднего отличия пикселя (0..255) на клетку тайла (tileSize x tileSize).
     // Сетка/антиалиасинг и сжатие дают < 1.0, движение фигуры или подсветка > 5.0.
     private const double DirtyTileMadThreshold = 2.6;
     private const int PeriodicFullRefreshTicks = 40;
@@ -38,6 +42,8 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
     private readonly int _boardRenderSize;
     private readonly int _planeLength;
     private readonly int _sampleFloatLength;
+
+    public string ModelPath { get; }
     private readonly double[,,] _cachedScreenProbs = new double[8, 8, NumClasses];
     private readonly int[] _dirtyTiles = new int[64];
     private float[] _tensorBuffer = Array.Empty<float>();
@@ -58,6 +64,8 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
             throw new ArgumentException("Путь к ONNX-модели не задан.", nameof(modelPath));
         if (!File.Exists(modelPath))
             throw new FileNotFoundException($"ONNX-модель не найдена: {modelPath}", modelPath);
+
+        ModelPath = Path.GetFullPath(modelPath);
 
         using var sessionOptions = new SessionOptions
         {
@@ -93,6 +101,48 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
     public string EngineName => "OnnxBoardRecognizer";
     public bool IsReady => !_disposed;
     public int TileSize => _tileSize;
+
+    /// <summary>
+    /// Разрешает путь к ONNX-модели. Явно заданный существующий путь имеет приоритет.
+    /// Для пути по умолчанию/пустого автоматически выбирается
+    /// models/pieces_64x64_universal.onnx при его наличии, иначе
+    /// models/pieces_48x48_tiny.onnx (с откатом на legacy models/pieces_64x64.onnx).
+    /// </summary>
+    public static string ResolveModelPath(string? configuredPath, string baseDirectory)
+    {
+        string configured = string.IsNullOrWhiteSpace(configuredPath)
+            ? DefaultModelRelativePath
+            : configuredPath.Trim();
+
+        string configuredFull = ResolveFullPath(configured, baseDirectory);
+        string defaultFull = ResolveFullPath(DefaultModelRelativePath, baseDirectory);
+        bool isDefaultSelection = string.Equals(configuredFull, defaultFull, StringComparison.OrdinalIgnoreCase);
+
+        if (!isDefaultSelection && File.Exists(configuredFull))
+            return configuredFull;
+
+        string universalFull = ResolveFullPath(UniversalModelRelativePath, baseDirectory);
+        if (File.Exists(universalFull))
+            return universalFull;
+
+        if (File.Exists(defaultFull))
+            return defaultFull;
+
+        string legacyFull = ResolveFullPath(LegacyModelRelativePath, baseDirectory);
+        if (File.Exists(legacyFull)
+            && !string.Equals(legacyFull, configuredFull, StringComparison.OrdinalIgnoreCase))
+            return legacyFull;
+
+        return isDefaultSelection ? defaultFull : configuredFull;
+    }
+
+    private static string ResolveFullPath(string pathOrRelative, string baseDirectory)
+    {
+        string combined = Path.IsPathRooted(pathOrRelative)
+            ? pathOrRelative
+            : Path.Combine(baseDirectory, pathOrRelative);
+        return Path.GetFullPath(combined);
+    }
     public const double LowConfidenceThreshold = 0.72;
     public double LastInferenceMs { get; private set; }
     public int LastDirtySquareCount { get; private set; }

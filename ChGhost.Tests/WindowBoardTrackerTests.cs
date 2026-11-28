@@ -152,6 +152,68 @@ public class WindowBoardTrackerTests
         Assert.True(tracker.IsRectOccludedByUpperWindows(targetHwnd, overlayHwnd, board));
     }
 
+    [Fact]
+    public void IsRectOccludedByUpperWindows_SingleWindowJustAbove15PercentCounts()
+    {
+        var query = new FakeWindowQuery();
+        IntPtr overlayHwnd = new(10);
+        IntPtr targetHwnd = new(20);
+        IntPtr popup = new(30);
+
+        // Board 400x400 = 160_000 px; threshold is strictly > 15% (24_000 px).
+        var board = new BoardRect(0, 0, 400, 400);
+
+        query.AddWindow(targetHwnd, new Rectangle(0, 0, 800, 800));
+        // 60x400 = 24_000 px -> exactly 15% -> NOT occluded.
+        query.AddWindow(popup, new Rectangle(0, 0, 60, 400));
+        query.ZOrderAbove[targetHwnd] = new[] { popup };
+
+        var tracker = new WindowBoardTracker(query);
+        Assert.False(tracker.IsRectOccludedByUpperWindows(targetHwnd, overlayHwnd, board));
+
+        // 61x400 = 24_400 px -> 15.25% -> occluded.
+        query.SetBounds(popup, new Rectangle(0, 0, 61, 400));
+        Assert.True(tracker.IsRectOccludedByUpperWindows(targetHwnd, overlayHwnd, board));
+    }
+
+    [Fact]
+    public void IsRectOccludedByUpperWindows_IgnoresMinimizedUpperWindowAtMinus32000()
+    {
+        var query = new FakeWindowQuery();
+        IntPtr overlayHwnd = new(10);
+        IntPtr targetHwnd = new(20);
+        IntPtr minimizedPopup = new(30);
+
+        var board = new BoardRect(0, 0, 400, 400);
+
+        query.AddWindow(targetHwnd, new Rectangle(0, 0, 800, 800));
+        // Minimized window reports (-32000,-32000) bounds and IsIconic -> must be skipped.
+        query.AddWindow(minimizedPopup, new Rectangle(-32000, -32000, 400, 400), isIconic: true);
+        query.ZOrderAbove[targetHwnd] = new[] { minimizedPopup };
+
+        var tracker = new WindowBoardTracker(query);
+        Assert.False(tracker.IsRectOccludedByUpperWindows(targetHwnd, overlayHwnd, board));
+    }
+
+    [Fact]
+    public void IsRectOccludedByUpperWindows_ReturnsFalse_WhenTargetHwndIsLost()
+    {
+        var query = new FakeWindowQuery();
+        IntPtr overlayHwnd = new(10);
+        IntPtr destroyedTarget = new(999);
+        IntPtr popup = new(30);
+
+        var board = new BoardRect(0, 0, 400, 400);
+
+        // Target HWND no longer exists -> no occlusion verdict, no crash.
+        query.AddWindow(popup, new Rectangle(0, 0, 400, 400));
+        query.ZOrderAbove[destroyedTarget] = new[] { popup };
+
+        var tracker = new WindowBoardTracker(query);
+        Assert.False(tracker.IsRectOccludedByUpperWindows(destroyedTarget, overlayHwnd, board));
+        Assert.False(tracker.IsCurrentTargetOccluded(overlayHwnd, board));
+    }
+
     private sealed class FakeWindowQuery : IWindowQuery
     {
         private readonly Dictionary<IntPtr, WindowEntry> _windows = new();

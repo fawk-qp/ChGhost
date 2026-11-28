@@ -132,37 +132,41 @@ namespace ChGhost
 
         internal static (string Path, bool UsedFallback) ResolveOnnxModelPath(string configuredPath, string baseDirectory)
         {
-            string modelPath = string.IsNullOrWhiteSpace(configuredPath)
-                ? "models/pieces_48x48_tiny.onnx"
+            string configured = string.IsNullOrWhiteSpace(configuredPath)
+                ? OnnxBoardRecognizer.DefaultModelRelativePath
                 : configuredPath.Trim();
-            if (!System.IO.Path.IsPathRooted(modelPath))
-                modelPath = System.IO.Path.Combine(baseDirectory, modelPath);
-            modelPath = System.IO.Path.GetFullPath(modelPath);
+            string configuredResolved = System.IO.Path.GetFullPath(
+                System.IO.Path.IsPathRooted(configured)
+                    ? configured
+                    : System.IO.Path.Combine(baseDirectory, configured));
 
-            if (File.Exists(modelPath))
-                return (modelPath, false);
-
-            string fallbackPath = System.IO.Path.GetFullPath(
-                System.IO.Path.Combine(baseDirectory, "models", "pieces_64x64.onnx"));
-            if (File.Exists(fallbackPath) && !string.Equals(modelPath, fallbackPath, StringComparison.OrdinalIgnoreCase))
-                return (fallbackPath, true);
-
-            return (modelPath, false);
+            string resolved = OnnxBoardRecognizer.ResolveModelPath(configuredPath, baseDirectory);
+            bool usedFallback = !string.Equals(resolved, configuredResolved, StringComparison.OrdinalIgnoreCase);
+            return (resolved, usedFallback);
         }
 
         private bool TryEnsureOnnxRecognizer(out string? errorReason)
         {
-            if (_onnxRecognizer != null)
-            {
-                errorReason = null;
-                return true;
-            }
+            string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+            var (modelPath, usedFallback) = ResolveOnnxModelPath(_settings.OnnxModelPath, baseDirectory);
+            if (usedFallback)
+                _logger.Info($"ONNX model resolved to {modelPath} (configured: '{_settings.OnnxModelPath}').");
 
             try
             {
-                var (modelPath, usedFallback) = ResolveOnnxModelPath(_settings.OnnxModelPath, AppDomain.CurrentDomain.BaseDirectory);
-                if (usedFallback)
-                    _logger.Warn($"ONNX model not found: {_settings.OnnxModelPath}. Falling back to {modelPath}.");
+                if (_onnxRecognizer != null)
+                {
+                    if (!File.Exists(modelPath)
+                        || string.Equals(_onnxRecognizer.ModelPath, modelPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        errorReason = null;
+                        return true;
+                    }
+
+                    _logger.Info($"ONNX model changed: {_onnxRecognizer.ModelPath} -> {modelPath}. Reloading recognizer.");
+                    _onnxRecognizer.Dispose();
+                    _onnxRecognizer = null;
+                }
 
                 _onnxRecognizer = new OnnxBoardRecognizer(modelPath, _logger);
                 errorReason = null;
@@ -1119,7 +1123,7 @@ namespace ChGhost
                 ResetBoardTracking();
                 ClearGraphics();
                 InvalidateOnnxCache();
-                _logger.Info("Recognizer switched via Alt+M: ONNX.");
+                _logger.Info($"Recognizer switched via Alt+M: ONNX (model={_onnxRecognizer!.ModelPath}, tile={_onnxRecognizer.TileSize}x{_onnxRecognizer.TileSize}).");
                 RedrawOverlay();
                 UpdateUI("Режим: ONNX · готов");
                 if (_isRunning && HasValidBoardBounds())

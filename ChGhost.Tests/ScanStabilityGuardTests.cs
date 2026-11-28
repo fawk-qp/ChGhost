@@ -98,6 +98,59 @@ public class ScanStabilityGuardTests
     }
 
     [Fact]
+    public void OcclusionRecovery_AlternatingFensNeverConfirmWithinCooldownWindow()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero));
+        var guard = new ScanStabilityGuard(clock);
+
+        guard.BeginScanCheck(isOccludedNow: true);
+        guard.BeginScanCheck(isOccludedNow: false);
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        ScanGateAction gate = guard.BeginScanCheck(isOccludedNow: false);
+        Assert.False(gate.ShouldSkipCapture);
+
+        const string fenA = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+        const string fenB = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR";
+
+        // Alternating FENs reset the 2-frame confirmation streak (ends on fenA).
+        for (int i = 0; i < 3; i++)
+        {
+            string fen = (i % 2 == 0) ? fenA : fenB;
+            RecoveryFrameDecision decision = guard.EvaluateRecoveryFrame(
+                fen, hasValidKings: true, hasSufficientConfidence: true);
+            Assert.True(decision.IsSettling);
+            Assert.False(decision.RecoveryJustCompleted);
+        }
+
+        // Two identical frames finally publish.
+        Assert.True(guard.EvaluateRecoveryFrame(fenB, hasValidKings: true, hasSufficientConfidence: true).IsSettling);
+        RecoveryFrameDecision completed = guard.EvaluateRecoveryFrame(
+            fenB, hasValidKings: true, hasSufficientConfidence: true);
+        Assert.False(completed.IsSettling);
+        Assert.True(completed.RecoveryJustCompleted);
+    }
+
+    [Fact]
+    public void AutoFlip_MidStreakFailureResetsPendingFlipCount()
+    {
+        var guard = new ScanStabilityGuard();
+
+        // First opposite-side frame -> streak 1, no flip.
+        Assert.False(guard.EvaluateAutoFlip(detectedSide: true, currentPlayAsBlack: false, hasSufficientConfidence: true));
+
+        // Frame matching current side on second step resets the streak.
+        Assert.False(guard.EvaluateAutoFlip(detectedSide: false, currentPlayAsBlack: false, hasSufficientConfidence: true));
+        Assert.False(guard.EvaluateAutoFlip(detectedSide: true, currentPlayAsBlack: false, hasSufficientConfidence: true));
+
+        // Low-confidence frame also resets the streak.
+        Assert.False(guard.EvaluateAutoFlip(detectedSide: true, currentPlayAsBlack: false, hasSufficientConfidence: false));
+        Assert.False(guard.EvaluateAutoFlip(detectedSide: true, currentPlayAsBlack: false, hasSufficientConfidence: true));
+
+        // Only the second consecutive high-confidence opposite frame flips.
+        Assert.True(guard.EvaluateAutoFlip(detectedSide: true, currentPlayAsBlack: false, hasSufficientConfidence: true));
+    }
+
+    [Fact]
     public void ConfidenceGate_TriggersWarningOnlyAfterConsecutiveLowConfidenceFrames()
     {
         var guard = new ScanStabilityGuard();
