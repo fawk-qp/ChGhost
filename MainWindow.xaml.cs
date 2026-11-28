@@ -44,7 +44,9 @@ namespace ChGhost
         private bool _useOnnxActive;
         private readonly IBoardDetector _boardDetector = new ManualBoardDetector();
         private readonly AutoBoardDetector _autoBoardDetector;
+        private readonly WindowBoardTracker _windowTracker = new();
         private readonly GameStateTracker _gameStateTracker = new();
+        private readonly ScanStabilityGuard _stabilityGuard = new();
 
         private readonly (char fen, string name)[] _manualFixOrder =
         {
@@ -84,6 +86,7 @@ namespace ChGhost
         private int _rescanRequested;
         private int _rescanForce;
         private System.Drawing.Rectangle _overlayMonitorBounds = System.Drawing.Rectangle.Empty;
+        private IntPtr _overlayHwnd;
         private bool _isAutoDetecting;
         private bool _isCalibrating;
 
@@ -101,6 +104,7 @@ namespace ChGhost
         private char[,]? _currentGrid = null;
         private bool _isScanning = false;
         private Bitmap? _captureBitmap;
+        private Bitmap? _directCaptureWindowBitmap;
         private CancellationTokenSource? _humanDelayCts;
         private readonly List<string> _advisorMoves = new();
 
@@ -205,6 +209,7 @@ namespace ChGhost
         {
             base.OnSourceInitialized(e);
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            _overlayHwnd = hwnd;
 
             int exStyle = Win32Interop.GetWindowLong(hwnd, Win32Interop.GwlExStyle);
             if (!Win32Interop.TrySetWindowLong(
@@ -317,6 +322,11 @@ namespace ChGhost
                         _topLeft = cursor;
                         SaveConfig();
                         ApplyOverlayMonitorBounds(new System.Drawing.Rectangle(cursor.X, cursor.Y, 1, 1));
+                        if (_boardDetector.Detect() is { IsValid: true } bounds1)
+                            TryAttachTargetWindowToBoard(bounds1);
+                        else
+                            _windowTracker.Reset();
+                        _stabilityGuard.Reset();
                         DrawCalibrationGrid();
                         InvalidateOnnxCache();
                         _logger.Info($"[П{_activeProfile}] Угол A8 задан ({_topLeft.X}, {_topLeft.Y})");
@@ -329,7 +339,18 @@ namespace ChGhost
                         SaveConfig();
                         BoardRect? bounds = _boardDetector.Detect();
                         if (bounds.HasValue)
+                        {
                             ApplyOverlayMonitorBounds(new System.Drawing.Rectangle(bounds.Value.Left, bounds.Value.Top, bounds.Value.Width, bounds.Value.Height));
+                            if (bounds.Value.IsValid)
+                                TryAttachTargetWindowToBoard(bounds.Value);
+                            else
+                                _windowTracker.Reset();
+                        }
+                        else
+                        {
+                            _windowTracker.Reset();
+                        }
+                        _stabilityGuard.Reset();
                         DrawCalibrationGrid();
                         InvalidateOnnxCache();
                         _logger.Info($"[П{_activeProfile}] Углы доски заданы.");
@@ -481,6 +502,7 @@ namespace ChGhost
             InvalidateScanState(requestRescan: _isRunning, forceCalculate: true);
             _activeProfile = (_activeProfile % PROFILE_COUNT) + 1;
             _boardDetector.Reset();
+            _windowTracker.Reset();
             _templateRecognizer.ResetCalibration();
             InvalidateOnnxCache();
             ResetBoardTracking();
@@ -578,6 +600,8 @@ namespace ChGhost
                             onnxRec.InvalidateCache();
                             using Bitmap boardBmp = CaptureBoardSnapshot(rect);
                             BoardRecognitionResult recognition = onnxRec.Recognize(boardBmp, playAsBlackSnap);
+                            if (recognition.MeanConfidence < ScanStabilityGuard.DefaultMinConfidenceThreshold)
+                                return (bool?)null;
                             return OnnxBoardRecognizer.TryDetectPlayAsBlackStrict(recognition.RawGrid, playAsBlackSnap);
                         });
                     }
@@ -604,6 +628,7 @@ namespace ChGhost
                 if (detectedSide.HasValue)
                     _playAsBlack = detectedSide.Value;
                 ApplyOverlayMonitorBounds(new System.Drawing.Rectangle(rect.Left, rect.Top, rect.Width, rect.Height));
+                TryAttachTargetWindowToBoard(rect);
                 SaveConfig();
 
                 InvalidateScanState(requestRescan: _isScanning, forceCalculate: _isScanning);
@@ -640,7 +665,13 @@ namespace ChGhost
             _isCalibrating = true;
             try
             {
-                bool boardOccluded = ActiveRecognizer is OnnxBoardRecognizer onnx && !onnx.LastBoardVisible;
+                if (HasValidBoardBounds())
+                    SyncTargetWindowBounds(out _);
+
+                bool targetOccluded = _boardDetector.Detect() is { IsValid: true } boundBeforeAlt3
+                    && !_settings.CaptureTargetWindowDirect
+                    && _windowTracker.IsCurrentTargetOccluded(_overlayHwnd, boundBeforeAlt3);
+                bool boardOccluded = targetOccluded || (ActiveRecognizer is OnnxBoardRecognizer onnx && !onnx.LastBoardVisible);
                 if (!HasValidBoardBounds() || boardOccluded)
                 {
                     long autoVersionSnap = Interlocked.Read(ref _stateVersion);
@@ -679,6 +710,8 @@ namespace ChGhost
                                 onnxRecognizer.InvalidateCache();
                                 using Bitmap boardBmp = CaptureBoardSnapshot(rect);
                                 BoardRecognitionResult recognition = onnxRecognizer.Recognize(boardBmp, playAsBlackSnap);
+                                if (recognition.MeanConfidence < ScanStabilityGuard.DefaultMinConfidenceThreshold)
+                                    return (bool?)null;
                                 return OnnxBoardRecognizer.TryDetectPlayAsBlackStrict(recognition.RawGrid, playAsBlackSnap);
                             });
                         }
@@ -896,6 +929,7 @@ namespace ChGhost
         private void ResetBoardTracking()
         {
             CancelHumanDelay();
+            _stabilityGuard.Reset();
             _gameStateTracker.Reset();
             _lastBestMove = "";
             _lastMoveRussianText = "";
@@ -1142,6 +1176,7 @@ namespace ChGhost
             InvalidateOnnxCache();
             _fixIndex = 0;
             _boardDetector.Reset();
+            _windowTracker.Reset();
             ResetBoardTracking();
 
             string cfgPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, GetActiveDbFileName());
@@ -1384,9 +1419,60 @@ namespace ChGhost
             return (bmp, bounds.X, bounds.Y);
         }
 
-        private Bitmap CaptureBoard()
+        private bool TryAttachTargetWindowToBoard(BoardRect bounds)
         {
-            BoardRect bounds = _boardDetector.Detect() ?? throw new InvalidOperationException("Board bounds are not configured.");
+            if (!_windowTracker.TryAttachToBoard(bounds, _overlayHwnd))
+                return false;
+
+            if (_windowTracker.RelativeBounds is { } rel)
+            {
+                _logger.Info($"[WINDOW] Bound board to target HWND=0x{_windowTracker.TargetHwnd.ToInt64():X} offset=({rel.OffsetX},{rel.OffsetY}) size={rel.Width}x{rel.Height}");
+            }
+            return true;
+        }
+
+        private bool SyncTargetWindowBounds(out BoardRect validBounds)
+        {
+            BoardRect? detected = _boardDetector.Detect();
+            if (detected is not { IsValid: true } current)
+            {
+                validBounds = default;
+                return false;
+            }
+
+            WindowSyncResult sync = _windowTracker.SyncBoardBounds(current);
+            if (sync.BindingLost)
+            {
+                _logger.Info("[WINDOW] Target HWND closed or destroyed; resetting window binding.");
+                _stabilityGuard.Reset();
+                ResetBoardTracking();
+                ClearGraphics();
+                UpdateUI("Целевое окно закрыто · нажмите Alt+F для привязки.");
+                validBounds = default;
+                return false;
+            }
+
+            if (sync.Moved)
+            {
+                _topLeft = new Point(sync.UpdatedRect.Left, sync.UpdatedRect.Top);
+                _bottomRight = new Point(sync.UpdatedRect.Right, sync.UpdatedRect.Bottom);
+                ApplyOverlayMonitorBounds(new System.Drawing.Rectangle(
+                    sync.UpdatedRect.Left,
+                    sync.UpdatedRect.Top,
+                    sync.UpdatedRect.Width,
+                    sync.UpdatedRect.Height));
+                SaveConfig();
+                InvalidateOnnxCache();
+                RedrawOverlayIfNeeded(_lastStableFullFen);
+                _logger.Info($"[WINDOW] Window moved; synced board bounds to {sync.UpdatedRect.Left},{sync.UpdatedRect.Top} -> {sync.UpdatedRect.Right},{sync.UpdatedRect.Bottom}");
+            }
+
+            validBounds = sync.UpdatedRect;
+            return validBounds.IsValid;
+        }
+
+        private Bitmap CaptureBoard(BoardRect bounds, IntPtr directTargetHwnd = default, BoardRelativeBounds? directRelative = null)
+        {
             int width = bounds.Width;
             int height = bounds.Height;
             if (_captureBitmap == null || _captureBitmap.Width != width || _captureBitmap.Height != height)
@@ -1394,9 +1480,101 @@ namespace ChGhost
                 _captureBitmap?.Dispose();
                 _captureBitmap = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
             }
+
+            if (directTargetHwnd != IntPtr.Zero
+                && directRelative is { } rel
+                && TryCaptureBoardDirect(directTargetHwnd, rel, _captureBitmap))
+            {
+                return _captureBitmap;
+            }
+
             using Graphics g = Graphics.FromImage(_captureBitmap);
             g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, new System.Drawing.Size(width, height));
             return _captureBitmap;
+        }
+
+        private bool TryCaptureBoardDirect(IntPtr targetHwnd, BoardRelativeBounds rel, Bitmap destination)
+        {
+            if (!Win32Interop.TryGetWindowRectangle(targetHwnd, out System.Drawing.Rectangle winRect)
+                || winRect.Width <= 0
+                || winRect.Height <= 0)
+                return false;
+
+            if (_directCaptureWindowBitmap == null
+                || _directCaptureWindowBitmap.Width != winRect.Width
+                || _directCaptureWindowBitmap.Height != winRect.Height)
+            {
+                _directCaptureWindowBitmap?.Dispose();
+                _directCaptureWindowBitmap = new Bitmap(winRect.Width, winRect.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            }
+
+            bool printed;
+            using (Graphics winGraphics = Graphics.FromImage(_directCaptureWindowBitmap))
+            {
+                winGraphics.Clear(Color.Black);
+                IntPtr hdc = winGraphics.GetHdc();
+                try
+                {
+                    printed = Win32Interop.TryPrintWindowFullContent(targetHwnd, hdc);
+                }
+                finally
+                {
+                    winGraphics.ReleaseHdc(hdc);
+                }
+            }
+
+            if (!printed)
+                return false;
+
+            var srcRect = new System.Drawing.Rectangle(rel.OffsetX, rel.OffsetY, destination.Width, destination.Height);
+            using (Graphics destGraphics = Graphics.FromImage(destination))
+            {
+                destGraphics.Clear(Color.Black);
+                destGraphics.DrawImage(
+                    _directCaptureWindowBitmap,
+                    new System.Drawing.Rectangle(0, 0, destination.Width, destination.Height),
+                    srcRect,
+                    GraphicsUnit.Pixel);
+            }
+
+            return !IsBitmapLikelyBlankBlack(destination);
+        }
+
+        private static bool IsBitmapLikelyBlankBlack(Bitmap bmp)
+        {
+            int w = bmp.Width;
+            int h = bmp.Height;
+            if (w <= 0 || h <= 0)
+                return true;
+
+            for (int gy = 1; gy <= 8; gy++)
+            {
+                int y = Math.Clamp(h * gy / 9, 0, h - 1);
+                for (int gx = 1; gx <= 8; gx++)
+                {
+                    int x = Math.Clamp(w * gx / 9, 0, w - 1);
+                    Color px = bmp.GetPixel(x, y);
+                    if (px.R > 2 || px.G > 2 || px.B > 2)
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool HasValidKingCount(char[,] grid)
+        {
+            int whiteKings = 0;
+            int blackKings = 0;
+            for (int r = 0; r < 8; r++)
+            {
+                for (int c = 0; c < 8; c++)
+                {
+                    if (grid[r, c] == 'K') whiteKings++;
+                    else if (grid[r, c] == 'k') blackKings++;
+                }
+            }
+            return whiteKings == 1 && blackKings == 1;
         }
 
         private Bitmap CaptureBoardSnapshot()
@@ -1437,12 +1615,46 @@ namespace ChGhost
             if (!forceCalculate && Win32Interop.IsLeftMouseButtonDown())
                 return;
 
+            if (!SyncTargetWindowBounds(out BoardRect validBounds))
+                return;
+
+            bool bypassZOrderOcclusion = _settings.CaptureTargetWindowDirect
+                && _windowTracker.TargetHwnd != IntPtr.Zero
+                && _windowTracker.IsTargetWindowVisibleAndNotMinimized();
+
+            bool isOccludedNow = !bypassZOrderOcclusion
+                && _windowTracker.IsCurrentTargetOccluded(_overlayHwnd, validBounds);
+
+            ScanGateAction gate = _stabilityGuard.BeginScanCheck(isOccludedNow);
+            if (isOccludedNow)
+            {
+                if (gate.JustEnteredOcclusion)
+                {
+                    _logger.Info("[OCCLUSION] Board occluded by upper window or minimized; pausing scans.");
+                    _lastBoardVisible = false;
+                    _lastBestMove = "";
+                    _lastMoveRussianText = "";
+                    _lastMoveIsCastling = false;
+                    _advisorMoves.Clear();
+                    ClearGraphics();
+                }
+                UpdateUI("Доска перекрыта");
+                await MaybeUnloadIdleEngineAsync();
+                return;
+            }
+
+            if (gate.ShouldSkipCapture)
+                return;
+
             _isScanning = true;
             _scanCts = CancellationTokenSource.CreateLinkedTokenSource(_appLifetimeCts.Token);
             CancellationToken scanToken = _scanCts.Token;
             long versionSnap = Interlocked.Read(ref _stateVersion);
             bool IsStale() => _shutdownStarted || versionSnap != Interlocked.Read(ref _stateVersion);
             bool playAsBlackSnap = _playAsBlack;
+            bool forceFullRefreshSnap = gate.ShouldInvalidateOnnxCache && _stabilityGuard.ConsumeForceFullRefresh();
+            IntPtr directHwndSnap = bypassZOrderOcclusion ? _windowTracker.TargetHwnd : IntPtr.Zero;
+            BoardRelativeBounds? directRelSnap = bypassZOrderOcclusion ? _windowTracker.RelativeBounds : null;
             _activeFen = null;
             double inferMs = 0;
             int dirtyCount = 0;
@@ -1451,17 +1663,22 @@ namespace ChGhost
                 IBoardRecognizer recognizerSnap = ActiveRecognizer;
                 BoardRecognitionResult recognition = await Task.Run(() =>
                 {
-                    Bitmap bmp = CaptureBoard();
+                    if (forceFullRefreshSnap && recognizerSnap is OnnxBoardRecognizer onnxPre)
+                        onnxPre.InvalidateCache();
+
+                    Bitmap bmp = CaptureBoard(validBounds, directHwndSnap, directRelSnap);
                     return recognizerSnap.Recognize(bmp, playAsBlackSnap);
                 });
                 if (IsStale()) return;
 
+                bool hasSufficientConfidence = true;
                 if (recognizerSnap is OnnxBoardRecognizer onnxRecognizer)
                 {
                     inferMs = onnxRecognizer.LastInferenceMs;
                     dirtyCount = onnxRecognizer.LastDirtySquareCount;
                     if (!onnxRecognizer.LastBoardVisible)
                     {
+                        _stabilityGuard.ReportVisualOcclusion();
                         if (_lastBoardVisible)
                         {
                             _logger.Info("Board is occluded; pausing board scans.");
@@ -1478,18 +1695,63 @@ namespace ChGhost
                     }
                     _lastBoardVisible = true;
 
-                    bool? strictSide = OnnxBoardRecognizer.TryDetectPlayAsBlackStrict(recognition.RawGrid, _playAsBlack);
-                    if (strictSide.HasValue && strictSide.Value != _playAsBlack)
+                    ConfidenceDecision confDecision = _stabilityGuard.EvaluateConfidence(
+                        recognition.MeanConfidence,
+                        isBoardVisible: true);
+                    hasSufficientConfidence = !confDecision.IsLowConfidence;
+                    if (confDecision.IsLowConfidence)
                     {
-                        _playAsBlack = strictSide.Value;
-                        recognition = onnxRecognizer.ReprojectCachedResult(_playAsBlack);
-                        playAsBlackSnap = _playAsBlack;
-                        ResetBoardTracking();
-                        SaveConfig();
-                        UpdateUI();
-                        _logger.Info($"[ORIENT] Auto-flipped playAsBlack={_playAsBlack} from live board.");
+                        _logger.Warn($"[VISION] Low ONNX confidence: mean={recognition.MeanConfidence:F3}, min={recognition.MinConfidence:F3} (< {ScanStabilityGuard.DefaultMinConfidenceThreshold:F2}); skipping frame.");
+                        if (confDecision.ShowStyleWarning)
+                        {
+                            _lastBestMove = "";
+                            _lastMoveRussianText = "";
+                            _lastMoveIsCastling = false;
+                            _advisorMoves.Clear();
+                            ClearGraphics();
+                            UpdateUI("Незнакомый стиль фигур · Alt+M шаблоны");
+                        }
+                        await MaybeUnloadIdleEngineAsync();
+                        return;
                     }
                 }
+                else
+                {
+                    _lastBoardVisible = true;
+                }
+
+                bool hasValidKings = HasValidKingCount(recognition.RawGrid);
+                bool? pendingFlip = recognizerSnap is OnnxBoardRecognizer
+                    ? OnnxBoardRecognizer.TryDetectPlayAsBlackStrict(recognition.RawGrid, _playAsBlack)
+                    : null;
+                bool confirmedAutoFlip = _stabilityGuard.EvaluateAutoFlip(
+                    pendingFlip,
+                    _playAsBlack,
+                    hasSufficientConfidence && hasValidKings);
+
+                RecoveryFrameDecision recoveryDecision = _stabilityGuard.EvaluateRecoveryFrame(
+                    recognition.RawFen,
+                    hasValidKings,
+                    hasSufficientConfidence);
+                if (recoveryDecision.IsSettling)
+                {
+                    await MaybeUnloadIdleEngineAsync();
+                    return;
+                }
+
+                if (confirmedAutoFlip && recognizerSnap is OnnxBoardRecognizer onnxFlip)
+                {
+                    _playAsBlack = pendingFlip!.Value;
+                    recognition = onnxFlip.ReprojectCachedResult(_playAsBlack);
+                    playAsBlackSnap = _playAsBlack;
+                    ResetBoardTracking();
+                    SaveConfig();
+                    UpdateUI();
+                    _logger.Info($"[ORIENT] Auto-flipped playAsBlack={_playAsBlack} from live board (confirmed by 2 frames).");
+                }
+
+                if (recoveryDecision.RecoveryJustCompleted && !forceCalculate)
+                    _gameStateTracker.PrimeDebouncedFen(recognition.RawFen);
 
                 scanToken.ThrowIfCancellationRequested();
                 if (IsStale()) return;
@@ -1517,9 +1779,18 @@ namespace ChGhost
 
                 if (tracking.IsUnchanged)
                 {
-                    await MaybeUnloadIdleEngineAsync();
-                    RedrawOverlayIfNeeded(fullFen);
-                    return;
+                    if (recoveryDecision.RecoveryJustCompleted && !tracking.IsWaitingForOpponent && string.IsNullOrEmpty(_lastBestMove))
+                    {
+                        tracking = _gameStateTracker.Update(recognition, forceCalculate: true, playAsBlackSnap);
+                    }
+                    else
+                    {
+                        await MaybeUnloadIdleEngineAsync();
+                        if (recoveryDecision.RecoveryJustCompleted && tracking.IsWaitingForOpponent)
+                            UpdateUI("Ожидание хода соперника…");
+                        RedrawOverlayIfNeeded(fullFen);
+                        return;
+                    }
                 }
 
                 if (tracking.IsWaitingForOpponent)
@@ -2043,6 +2314,8 @@ namespace ChGhost
                     {
                         _captureBitmap?.Dispose();
                         _captureBitmap = null;
+                        _directCaptureWindowBitmap?.Dispose();
+                        _directCaptureWindowBitmap = null;
                         _onnxRecognizer?.Dispose();
                         _onnxRecognizer = null;
                     }

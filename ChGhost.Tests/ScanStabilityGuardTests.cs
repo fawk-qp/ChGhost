@@ -1,0 +1,134 @@
+using ChGhost.Core.Tracking;
+
+namespace ChGhost.Tests;
+
+public class ScanStabilityGuardTests
+{
+    [Fact]
+    public void OcclusionRecovery_Enforces250MsCooldownAndSingleOnnxInvalidation()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero));
+        var guard = new ScanStabilityGuard(clock);
+
+        ScanGateAction occluded1 = guard.BeginScanCheck(isOccludedNow: true);
+        Assert.True(occluded1.ShouldSkipCapture);
+        Assert.True(occluded1.JustEnteredOcclusion);
+
+        ScanGateAction occluded2 = guard.BeginScanCheck(isOccludedNow: true);
+        Assert.True(occluded2.ShouldSkipCapture);
+        Assert.False(occluded2.JustEnteredOcclusion);
+
+        ScanGateAction uncoveredAt0Ms = guard.BeginScanCheck(isOccludedNow: false);
+        Assert.True(uncoveredAt0Ms.ShouldSkipCapture);
+        Assert.True(uncoveredAt0Ms.ExitedOcclusion);
+        Assert.True(uncoveredAt0Ms.InRecoveryCooldown);
+        Assert.False(uncoveredAt0Ms.ShouldInvalidateOnnxCache);
+
+        clock.Advance(TimeSpan.FromMilliseconds(249));
+        ScanGateAction uncoveredAt249Ms = guard.BeginScanCheck(isOccludedNow: false);
+        Assert.True(uncoveredAt249Ms.ShouldSkipCapture);
+        Assert.True(uncoveredAt249Ms.InRecoveryCooldown);
+
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        ScanGateAction uncoveredAt250Ms = guard.BeginScanCheck(isOccludedNow: false);
+        Assert.False(uncoveredAt250Ms.ShouldSkipCapture);
+        Assert.False(uncoveredAt250Ms.InRecoveryCooldown);
+        Assert.True(uncoveredAt250Ms.ShouldInvalidateOnnxCache);
+
+        Assert.True(guard.ConsumeForceFullRefresh());
+        Assert.False(guard.ConsumeForceFullRefresh());
+    }
+
+    [Fact]
+    public void OcclusionRecovery_RequiresTwoIdenticalValidFramesBeforePublishing()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 11, 28, 12, 0, 0, TimeSpan.Zero));
+        var guard = new ScanStabilityGuard(clock);
+
+        guard.BeginScanCheck(isOccludedNow: true);
+        guard.BeginScanCheck(isOccludedNow: false);
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        ScanGateAction gate = guard.BeginScanCheck(isOccludedNow: false);
+        Assert.False(gate.ShouldSkipCapture);
+
+        const string fenA = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+        const string fenB = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR";
+
+        // Invalid king count or low confidence resets confirmation.
+        Assert.True(guard.EvaluateRecoveryFrame(fenA, hasValidKings: false, hasSufficientConfidence: true).IsSettling);
+
+        // First valid frame (A) -> settling.
+        RecoveryFrameDecision firstA = guard.EvaluateRecoveryFrame(fenA, hasValidKings: true, hasSufficientConfidence: true);
+        Assert.True(firstA.IsSettling);
+        Assert.False(firstA.RecoveryJustCompleted);
+
+        // Different frame (B) resets streak to 1 for B -> still settling.
+        RecoveryFrameDecision firstB = guard.EvaluateRecoveryFrame(fenB, hasValidKings: true, hasSufficientConfidence: true);
+        Assert.True(firstB.IsSettling);
+        Assert.False(firstB.RecoveryJustCompleted);
+
+        // Second consecutive identical valid frame (B) -> recovery completes and publishes.
+        RecoveryFrameDecision secondB = guard.EvaluateRecoveryFrame(fenB, hasValidKings: true, hasSufficientConfidence: true);
+        Assert.False(secondB.IsSettling);
+        Assert.True(secondB.RecoveryJustCompleted);
+
+        // Subsequent frames publish immediately until next occlusion.
+        RecoveryFrameDecision steady = guard.EvaluateRecoveryFrame(fenB, hasValidKings: true, hasSufficientConfidence: true);
+        Assert.False(steady.IsSettling);
+        Assert.False(steady.RecoveryJustCompleted);
+    }
+
+    [Fact]
+    public void AutoFlip_RequiresTwoConsecutiveHighConfidenceConfirmingFrames()
+    {
+        var guard = new ScanStabilityGuard();
+
+        // Low-confidence flip attempt is ignored.
+        Assert.False(guard.EvaluateAutoFlip(detectedSide: true, currentPlayAsBlack: false, hasSufficientConfidence: false));
+
+        // Single opposite-side frame does NOT flip yet.
+        Assert.False(guard.EvaluateAutoFlip(detectedSide: true, currentPlayAsBlack: false, hasSufficientConfidence: true));
+
+        // Interrupted by null resets streak.
+        Assert.False(guard.EvaluateAutoFlip(detectedSide: null, currentPlayAsBlack: false, hasSufficientConfidence: true));
+        Assert.False(guard.EvaluateAutoFlip(detectedSide: true, currentPlayAsBlack: false, hasSufficientConfidence: true));
+
+        // Second consecutive opposite-side frame with high confidence confirms Auto-flip.
+        Assert.True(guard.EvaluateAutoFlip(detectedSide: true, currentPlayAsBlack: false, hasSufficientConfidence: true));
+    }
+
+    [Fact]
+    public void ConfidenceGate_TriggersWarningOnlyAfterConsecutiveLowConfidenceFrames()
+    {
+        var guard = new ScanStabilityGuard();
+
+        ConfidenceDecision c1 = guard.EvaluateConfidence(0.65, isBoardVisible: true);
+        Assert.True(c1.IsLowConfidence);
+        Assert.False(c1.ShowStyleWarning);
+
+        ConfidenceDecision c2 = guard.EvaluateConfidence(0.71, isBoardVisible: true);
+        Assert.True(c2.IsLowConfidence);
+        Assert.False(c2.ShowStyleWarning);
+
+        ConfidenceDecision c3 = guard.EvaluateConfidence(0.50, isBoardVisible: true);
+        Assert.True(c3.IsLowConfidence);
+        Assert.True(c3.ShowStyleWarning);
+        Assert.Equal(3, c3.ConsecutiveLowCount);
+
+        ConfidenceDecision recovered = guard.EvaluateConfidence(0.92, isBoardVisible: true);
+        Assert.False(recovered.IsLowConfidence);
+        Assert.False(recovered.ShowStyleWarning);
+        Assert.Equal(0, recovered.ConsecutiveLowCount);
+    }
+
+    private sealed class TestTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _utcNow;
+
+        public TestTimeProvider(DateTimeOffset start) => _utcNow = start;
+
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+
+        public void Advance(TimeSpan delta) => _utcNow = _utcNow.Add(delta);
+    }
+}

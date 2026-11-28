@@ -11,6 +11,7 @@ public sealed class GameStateTracker
     private char[,]? _confirmedGrid;
     private string _lastRawFen = "";
     private string _lastStableFen = "";
+    private bool _isWaitingForOpponent;
     private readonly ChessHistoryTracker _history = new();
 
     public void Reset()
@@ -18,7 +19,13 @@ public sealed class GameStateTracker
         _confirmedGrid = null;
         _lastRawFen = "";
         _lastStableFen = "";
+        _isWaitingForOpponent = false;
         _history.Reset();
+    }
+
+    internal void PrimeDebouncedFen(string rawFen)
+    {
+        _lastRawFen = rawFen;
     }
 
     public TrackingUpdate Update(BoardRecognitionResult recognition, bool forceCalculate, bool playAsBlack)
@@ -95,6 +102,7 @@ public sealed class GameStateTracker
                 HalfmoveClock = history.HalfmoveClock,
                 FullmoveNumber = history.FullmoveNumber,
                 IsUnchanged = true,
+                IsWaitingForOpponent = _isWaitingForOpponent,
                 WhiteKings = whiteKings,
                 BlackKings = blackKings,
                 Confidence = history.Confidence
@@ -127,6 +135,7 @@ public sealed class GameStateTracker
             {
                 _lastStableFen = stableFen;
                 _confirmedGrid = stableGrid;
+                _isWaitingForOpponent = true;
                 return new TrackingUpdate
                 {
                     Grid = stableGrid,
@@ -147,6 +156,7 @@ public sealed class GameStateTracker
 
         _lastStableFen = stableFen;
         _confirmedGrid = stableGrid;
+        _isWaitingForOpponent = !isMyTurn;
         return new TrackingUpdate
         {
             Grid = stableGrid,

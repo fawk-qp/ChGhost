@@ -206,6 +206,12 @@ public class SettingsStoreTests
         AppSettings reloadedOnnx = store.Load();
         Assert.True(reloadedOnnx.UseOnnxRecognizer);
         Assert.Equal("Onnx", reloadedOnnx.RecognizerMode);
+        Assert.False(reloadedOnnx.CaptureTargetWindowDirect);
+
+        reloadedOnnx.CaptureTargetWindowDirect = true;
+        store.Save(reloadedOnnx);
+        AppSettings reloadedDirect = store.Load();
+        Assert.True(reloadedDirect.CaptureTargetWindowDirect);
     }
 
     private sealed class TestLogger : IAppLogger

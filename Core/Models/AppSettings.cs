@@ -25,6 +25,7 @@ public sealed class AppSettings
     public string EngineExecutablePath { get; set; } = "stockfish.exe";
     public int EngineIdleUnloadSeconds { get; set; } = 90;
     public bool ExcludeFromCapture { get; set; } = true;
+    public bool CaptureTargetWindowDirect { get; set; } = false;
     public bool StealthHumanize { get; set; } = true;
     public int MultiPvCount { get; set; } = 4;
     public int HumanMaxCpLoss { get; set; } = 45;
@@ -61,6 +62,7 @@ public sealed class AppSettings
         , EngineExecutablePath = "stockfish.exe"
         , EngineIdleUnloadSeconds = 90
         , ExcludeFromCapture = true
+        , CaptureTargetWindowDirect = false
         , StealthHumanize = true
         , MultiPvCount = 4
         , HumanMaxCpLoss = 45

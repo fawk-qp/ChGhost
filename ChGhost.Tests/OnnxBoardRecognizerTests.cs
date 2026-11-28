@@ -154,6 +154,31 @@ public class OnnxBoardRecognizerTests
         Assert.False(fixedBatchOne);
     }
 
+    [Fact]
+    public void ComputeConfidenceStats_ComputesExactMeanAndMinAcross64Squares()
+    {
+        var probs = new double[8, 8, 13];
+        for (int r = 0; r < 8; r++)
+        {
+            for (int c = 0; c < 8; c++)
+                probs[r, c, 0] = 0.80;
+        }
+        probs[0, 0, 1] = 0.40;
+        probs[0, 0, 0] = 0.40; // max on (0,0) becomes 0.40
+
+        var (mean, min) = OnnxBoardRecognizer.ComputeConfidenceStats(probs);
+
+        Assert.Equal(0.40, min, precision: 6);
+        Assert.Equal((63 * 0.80 + 0.40) / 64.0, mean, precision: 6);
+
+        var grid = CreateStartingGrid();
+        var lowResult = new ChGhost.Core.Models.BoardRecognitionResult(grid, probs, new double[8, 8], "fen", mean, min);
+        Assert.False(OnnxBoardRecognizer.IsLowConfidence(lowResult));
+
+        var veryLow = new ChGhost.Core.Models.BoardRecognitionResult(grid, probs, new double[8, 8], "fen", 0.71, 0.25);
+        Assert.True(OnnxBoardRecognizer.IsLowConfidence(veryLow));
+    }
+
     private static char[,] CreateGridFromRows(params string[] rows)
     {
         Assert.Equal(8, rows.Length);

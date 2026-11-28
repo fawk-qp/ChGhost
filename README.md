@@ -49,6 +49,7 @@ ChGhost is a Windows x64 WPF educational chess overlay trainer for position anal
 | `ScanIntervalBlitzMs` / `ScanIntervalRapidMs` | `120` / `450` | Board scan interval per preset |
 | `CommandTimeoutMs` | `3500` | UCI command timeout |
 | `ExcludeFromCapture` | `true` | Exclude overlay from screen capture |
+| `CaptureTargetWindowDirect` | `false` | Capture bound target `HWND` via `PrintWindow(PW_RENDERFULLCONTENT)` even if covered by other windows (falls back to screen capture on failure) |
 | `StealthHumanize` | `true` | Enable advisor mode (`MultiPV` candidate selection) |
 | `MultiPvCount` | `4` | MultiPV lines collected in advisor mode |
 | `HumanMaxCpLoss` / `HumanTemperature` | `45` / `32` | Max CP loss (`0–300`) / selection temperature |

@@ -18,6 +18,12 @@ public static class Win32Interop
     public const uint ModNoRepeat = 0x4000;
     public const uint MOD_NOREPEAT = ModNoRepeat;
     public const int VkLButton = 0x01;
+    public const uint GaRoot = 2;
+    public const uint GwHwndNext = 2;
+    public const uint GwHwndPrev = 3;
+    public const int DwmwaCloaked = 14;
+    public const uint LwaAlpha = 0x00000002;
+    public const uint PwRenderFullContent = 0x00000002;
     private const int SM_XVIRTUALSCREEN = 76;
     private const int SM_YVIRTUALSCREEN = 77;
     private const int SM_CXVIRTUALSCREEN = 78;
@@ -145,8 +151,117 @@ public static class Win32Interop
             physicalBounds.Left, physicalBounds.Top, physicalBounds.Width, physicalBounds.Height,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
+    public static IntPtr GetRootWindowAtPoint(Point screenPoint, IntPtr excludeHwnd)
+    {
+        IntPtr atPoint = NativeMethods.WindowFromPoint(new NativePoint { X = screenPoint.X, Y = screenPoint.Y });
+        if (atPoint != IntPtr.Zero)
+        {
+            IntPtr root = NativeMethods.GetAncestor(atPoint, GaRoot);
+            IntPtr resolved = root != IntPtr.Zero ? root : atPoint;
+            if (resolved != IntPtr.Zero && resolved != excludeHwnd)
+                return resolved;
+        }
+
+        var visited = new HashSet<IntPtr>();
+        IntPtr cur = NativeMethods.GetTopWindow(IntPtr.Zero);
+        int steps = 0;
+        while (cur != IntPtr.Zero && steps++ < 4096 && visited.Add(cur))
+        {
+            if (cur != excludeHwnd
+                && NativeMethods.IsWindowVisible(cur)
+                && !NativeMethods.IsIconic(cur)
+                && !IsWindowCloaked(cur)
+                && TryGetWindowRectangle(cur, out Rectangle rect)
+                && rect.Width > 0 && rect.Height > 0
+                && rect.Contains(screenPoint))
+            {
+                int exStyle = GetWindowLong(cur, GwlExStyle);
+                if ((exStyle & WsExTransparent) == 0 && (exStyle & WsExToolWindow) == 0)
+                    return cur;
+            }
+            cur = NativeMethods.GetWindow(cur, GwHwndNext);
+        }
+
+        return IntPtr.Zero;
+    }
+
+    public static bool IsWindow(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && NativeMethods.IsWindow(hwnd);
+
+    public static bool IsWindowVisible(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(hwnd);
+
+    public static bool IsIconic(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && NativeMethods.IsIconic(hwnd);
+
+    public static bool IsWindowCloaked(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+            return false;
+
+        try
+        {
+            int hr = NativeMethods.DwmGetWindowAttribute(hwnd, DwmwaCloaked, out int cloaked, sizeof(int));
+            return hr == 0 && cloaked != 0;
+        }
+        catch (DllNotFoundException)
+        {
+            return false;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    public static IntPtr GetWindowAbove(IntPtr hwnd) =>
+        hwnd == IntPtr.Zero ? IntPtr.Zero : NativeMethods.GetWindow(hwnd, GwHwndPrev);
+
+    public static bool TryGetWindowRectangle(IntPtr hwnd, out Rectangle bounds)
+    {
+        if (hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(hwnd, out NativeRect rect))
+        {
+            bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            return true;
+        }
+
+        bounds = Rectangle.Empty;
+        return false;
+    }
+
+    public static bool TryGetClientRectangle(IntPtr hwnd, out Rectangle bounds)
+    {
+        if (hwnd != IntPtr.Zero && NativeMethods.GetClientRect(hwnd, out NativeRect rect))
+        {
+            bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            return true;
+        }
+
+        bounds = Rectangle.Empty;
+        return false;
+    }
+
+    public static bool IsWindowZeroOpacityLayered(IntPtr hwnd, int exStyle)
+    {
+        if (hwnd == IntPtr.Zero || (exStyle & WsExLayered) == 0)
+            return false;
+
+        return NativeMethods.GetLayeredWindowAttributes(hwnd, out _, out byte alpha, out uint flags)
+            && (flags & LwaAlpha) != 0
+            && alpha == 0;
+    }
+
+    public static bool HasWindowTitle(IntPtr hwnd) =>
+        hwnd != IntPtr.Zero && NativeMethods.GetWindowTextLengthW(hwnd) > 0;
+
+    public static bool TryPrintWindowFullContent(IntPtr hwnd, IntPtr hdc) =>
+        hwnd != IntPtr.Zero && hdc != IntPtr.Zero && NativeMethods.PrintWindow(hwnd, hdc, PwRenderFullContent);
+
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint { public int X; public int Y; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MONITORINFO
@@ -223,5 +338,49 @@ public static class Win32Interop
 
         [DllImport("user32.dll")]
         internal static extern int GetSystemMetrics(int nIndex);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr WindowFromPoint(NativePoint point);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool IsWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool IsWindowVisible(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool IsIconic(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetTopWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetClientRect(IntPtr hWnd, out NativeRect lpRect);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        internal static extern int GetWindowTextLengthW(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetLayeredWindowAttributes(
+            IntPtr hwnd, out uint pcrKey, out byte pbAlpha, out uint pdwFlags);
+
+        [DllImport("dwmapi.dll")]
+        internal static extern int DwmGetWindowAttribute(
+            IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
     }
 }

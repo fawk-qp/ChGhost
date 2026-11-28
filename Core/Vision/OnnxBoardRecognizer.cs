@@ -93,9 +93,18 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
     public string EngineName => "OnnxBoardRecognizer";
     public bool IsReady => !_disposed;
     public int TileSize => _tileSize;
+    public const double LowConfidenceThreshold = 0.72;
     public double LastInferenceMs { get; private set; }
     public int LastDirtySquareCount { get; private set; }
     public bool LastBoardVisible { get; private set; } = true;
+    public double LastMeanConfidence { get; private set; } = 1.0;
+    public double LastMinConfidence { get; private set; } = 1.0;
+
+    public static bool IsLowConfidence(BoardRecognitionResult result, double threshold = LowConfidenceThreshold)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        return result.MeanConfidence < threshold;
+    }
 
     public void InvalidateCache()
     {
@@ -121,6 +130,8 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
             BoardRecognitionResult result = BuildResultFromCache(playAsBlack);
             _cachedResult = result;
             _cachedPlayAsBlack = playAsBlack;
+            LastMeanConfidence = result.MeanConfidence;
+            LastMinConfidence = result.MinConfidence;
             return result;
         }
     }
@@ -252,6 +263,8 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
             {
                 LastBoardVisible = false;
                 LastDirtySquareCount = 0;
+                LastMeanConfidence = 0.0;
+                LastMinConfidence = 0.0;
                 sw.Stop();
                 LastInferenceMs = sw.Elapsed.TotalMilliseconds;
                 _hasCache = false;
@@ -299,11 +312,17 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
             LastInferenceMs = sw.Elapsed.TotalMilliseconds;
 
             if (dirtyCount == 0 && _cachedResult is not null && _cachedPlayAsBlack == playAsBlack)
+            {
+                LastMeanConfidence = _cachedResult.MeanConfidence;
+                LastMinConfidence = _cachedResult.MinConfidence;
                 return _cachedResult;
+            }
 
             BoardRecognitionResult result = BuildResultFromCache(playAsBlack);
             _cachedResult = result;
             _cachedPlayAsBlack = playAsBlack;
+            LastMeanConfidence = result.MeanConfidence;
+            LastMinConfidence = result.MinConfidence;
             return result;
         }
     }
@@ -482,7 +501,32 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
         for (int r = 0; r < 8; r++)
         for (int c = 0; c < 8; c++)
             grid[r, c] = '1';
-        return new BoardRecognitionResult(grid, new double[8, 8, NumClasses], new double[8, 8], "8/8/8/8/8/8/8/8");
+        return new BoardRecognitionResult(grid, new double[8, 8, NumClasses], new double[8, 8], "8/8/8/8/8/8/8/8", meanConfidence: 0.0, minConfidence: 0.0);
+    }
+
+    internal static (double Mean, double Min) ComputeConfidenceStats(double[,,] screenProbs)
+    {
+        double sum = 0.0;
+        double min = 1.0;
+
+        for (int sr = 0; sr < 8; sr++)
+        {
+            for (int sc = 0; sc < 8; sc++)
+            {
+                double best = screenProbs[sr, sc, 0];
+                for (int k = 1; k < NumClasses; k++)
+                {
+                    double p = screenProbs[sr, sc, k];
+                    if (p > best)
+                        best = p;
+                }
+                sum += best;
+                if (best < min)
+                    min = best;
+            }
+        }
+
+        return (sum / 64.0, min);
     }
 
     private BoardRecognitionResult BuildResultFromCache(bool playAsBlack)
@@ -491,6 +535,8 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
         double[,,] classScores = new double[8, 8, NumClasses];
         double[,] confidences = new double[8, 8];
         var activeCells = new List<(int Row, int Col, double Score)>(32);
+        double totalMaxProb = 0.0;
+        double minMaxProb = 1.0;
 
         for (int sr = 0; sr < 8; sr++)
         {
@@ -514,6 +560,10 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
                     }
                 }
 
+                totalMaxProb += bestProb;
+                if (bestProb < minMaxProb)
+                    minMaxProb = bestProb;
+
                 char piece = ClassToFen[bestClass];
                 grid[boardR, boardC] = piece;
                 confidences[boardR, boardC] = bestClass == 0 ? 0.0 : bestProb;
@@ -530,7 +580,13 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
                 grid[item.Row, item.Col] = '1';
         }
 
-        return new BoardRecognitionResult(grid, classScores, confidences, GridToFen(grid));
+        return new BoardRecognitionResult(
+            grid,
+            classScores,
+            confidences,
+            GridToFen(grid),
+            meanConfidence: totalMaxProb / 64.0,
+            minConfidence: minMaxProb);
     }
 
     private static void ValidateModelMetadata(
