@@ -19,7 +19,29 @@ public class HotkeyAndRecognizerModeTests
         Assert.Equal(hotkeys.Length, hotkeys.Select(h => h.Id).Distinct().Count());
         Assert.Equal(hotkeys.Length, hotkeys.Select(h => h.Key).Distinct().Count());
         Assert.Contains(hotkeys, h => h.Id == 9 && h.Key == 0x51 && h.Name == "Alt+Q");
+        Assert.Contains(hotkeys, h => h.Id == 13 && h.Key == 0x56 && h.Name == "Alt+V");
         Assert.Contains(hotkeys, h => h.Id == 18 && h.Key == 0x4D && h.Name == "Alt+M");
+    }
+
+    [Fact]
+    public void OverlayHotkeyRegistrationFallsBackToAltX()
+    {
+        var attemptedKeys = new List<uint>();
+
+        var result = MainWindow.RegisterHotKeyWithFallback(
+            (13, 0x56, "Alt+V"),
+            (0x58, "Alt+X"),
+            (uint key, out int errorCode) =>
+            {
+                attemptedKeys.Add(key);
+                errorCode = 1409;
+                return key == 0x58;
+            });
+
+        Assert.True(result.Success);
+        Assert.True(result.UsedFallback);
+        Assert.Equal("Alt+X", result.Name);
+        Assert.Equal(new uint[] { 0x56, 0x58 }, attemptedKeys);
     }
 
     [Fact]
@@ -27,14 +49,25 @@ public class HotkeyAndRecognizerModeTests
     {
         Assert.Equal(string.Empty, MainWindow.BuildHotkeyRegistrationWarning(Array.Empty<string>()));
 
-        string nonExitWarning = MainWindow.BuildHotkeyRegistrationWarning(new[] { "Alt+G" });
-        Assert.Contains("Alt+G", nonExitWarning);
+        string nonExitWarning = MainWindow.BuildHotkeyRegistrationWarning(new[] { "Alt+V" });
+        Assert.Contains("Alt+V", nonExitWarning);
         Assert.DoesNotContain("Alt+F4", nonExitWarning);
 
-        string exitWarning = MainWindow.BuildHotkeyRegistrationWarning(new[] { "Alt+G", "Alt+Q" });
-        Assert.Contains("Alt+G", exitWarning);
+        string exitWarning = MainWindow.BuildHotkeyRegistrationWarning(new[] { "Alt+V", "Alt+Q" });
+        Assert.Contains("Alt+V", exitWarning);
         Assert.Contains("Alt+Q", exitWarning);
         Assert.Contains("Alt+F4", exitWarning);
+    }
+
+    [Theory]
+    [InlineData(false, 450, 450, 450)]  // Rapid preset above the floor keeps its interval
+    [InlineData(true, 120, 450, 400)]   // Blitz backs off to the 400 ms floor
+    [InlineData(false, 200, 200, 400)]  // User-lowered intervals never speed up during occlusion
+    public void ComputeOcclusionScanInterval_NeverSpeedsUpTheScan(bool isBlitzTurboMode, int blitzMs, int rapidMs, int expectedMs)
+    {
+        int actual = MainWindow.ComputeOcclusionScanIntervalMs(isBlitzTurboMode, blitzMs, rapidMs);
+
+        Assert.Equal(expectedMs, actual);
     }
 
     [Fact]

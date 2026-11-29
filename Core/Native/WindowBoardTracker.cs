@@ -63,6 +63,12 @@ public sealed class WindowBoardTracker
     private IntPtr _targetHwnd;
     private BoardRelativeBounds? _relativeBounds;
 
+    // Переиспользуемые буферы проверки перекрытия: скан вызывается каждые 120–450 мс,
+    // аллокации List/HashSet на каждый тик — лишний GC-нагруз во время [OCCLUSION].
+    // Методы трекера вызываются только из scan-потока UI-диспетчера (без перекрытия вызовов).
+    private readonly List<Rectangle> _occludingScratch = new();
+    private readonly HashSet<IntPtr> _visitedScratch = new();
+
     public WindowBoardTracker(IWindowQuery? windowQuery = null)
     {
         _windowQuery = windowQuery ?? Win32WindowQuery.Instance;
@@ -195,28 +201,28 @@ public sealed class WindowBoardTracker
 
         long boardArea = (long)boardRect.Width * boardRect.Height;
         var boardRectangle = new Rectangle(boardRect.Left, boardRect.Top, boardRect.Width, boardRect.Height);
-        var occludingRects = new List<Rectangle>();
-        var visited = new HashSet<IntPtr>();
+        _occludingScratch.Clear();
+        _visitedScratch.Clear();
 
         IntPtr cur = _windowQuery.GetWindowAbove(targetHwnd);
         int steps = 0;
-        while (cur != IntPtr.Zero && steps++ < MaxZOrderSteps && visited.Add(cur))
+        while (cur != IntPtr.Zero && steps++ < MaxZOrderSteps && _visitedScratch.Add(cur))
         {
             if (ShouldCountWindowInOcclusion(cur, overlayHwnd, boardRectangle, out Rectangle overlap))
             {
                 long singleArea = (long)overlap.Width * overlap.Height;
                 if (singleArea * 100L > boardArea * OcclusionThresholdPercent)
                     return true;
-                occludingRects.Add(overlap);
+                _occludingScratch.Add(overlap);
             }
 
             cur = _windowQuery.GetWindowAbove(cur);
         }
 
-        if (occludingRects.Count <= 1)
+        if (_occludingScratch.Count <= 1)
             return false;
 
-        long unionArea = ComputeUnionArea(occludingRects);
+        long unionArea = ComputeUnionArea(_occludingScratch);
         return unionArea * 100L > boardArea * OcclusionThresholdPercent;
     }
 

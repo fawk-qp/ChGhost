@@ -41,6 +41,9 @@ namespace ChGhost
         private int _activeProfile = 1;
         private readonly TemplateRecognizer _templateRecognizer = new();
         private OnnxBoardRecognizer? _onnxRecognizer;
+        private readonly DeferredDisposer<OnnxBoardRecognizer> _retiredRecognizers =
+            new(TimeSpan.FromSeconds(10), DisposeOnnxRecognizerSafely);
+        private readonly EngineResultCache _engineResultCache = new();
         private bool _useOnnxActive;
         private readonly IBoardDetector _boardDetector = new ManualBoardDetector();
         private readonly AutoBoardDetector _autoBoardDetector;
@@ -89,6 +92,7 @@ namespace ChGhost
         private IntPtr _overlayHwnd;
         private bool _isAutoDetecting;
         private bool _isCalibrating;
+        private bool _occlusionBackoffActive;
 
         private readonly DispatcherTimer _scanTimer = new();
         private string _lastBestMove = "";
@@ -130,26 +134,50 @@ namespace ChGhost
             };
         }
 
-        internal static (string Path, bool UsedFallback) ResolveOnnxModelPath(string configuredPath, string baseDirectory)
+        internal static (string Path, bool UsedFallback, bool ConfiguredInvalid) ResolveOnnxModelPath(string configuredPath, string baseDirectory)
         {
             string configured = string.IsNullOrWhiteSpace(configuredPath)
                 ? OnnxBoardRecognizer.DefaultModelRelativePath
                 : configuredPath.Trim();
-            string configuredResolved = System.IO.Path.GetFullPath(
-                System.IO.Path.IsPathRooted(configured)
-                    ? configured
-                    : System.IO.Path.Combine(baseDirectory, configured));
 
-            string resolved = OnnxBoardRecognizer.ResolveModelPath(configuredPath, baseDirectory);
-            bool usedFallback = !string.Equals(resolved, configuredResolved, StringComparison.OrdinalIgnoreCase);
-            return (resolved, usedFallback);
+            // NUL-байты/недопустимые символы/чрезмерная длина: откат к выбору модели по умолчанию без падения запуска.
+            bool configuredInvalid = OnnxBoardRecognizer.ContainsInvalidPathText(configured);
+            if (configuredInvalid)
+                configured = OnnxBoardRecognizer.DefaultModelRelativePath;
+
+            string configuredResolved = SafeGetFullPath(configured, baseDirectory);
+            string resolved = SafeGetFullPath(OnnxBoardRecognizer.ResolveModelPath(configured, baseDirectory), baseDirectory);
+            bool usedFallback = configuredInvalid
+                || !string.Equals(resolved, configuredResolved, StringComparison.OrdinalIgnoreCase);
+            return (resolved, usedFallback, configuredInvalid);
+        }
+
+        private static string SafeGetFullPath(string pathOrRelative, string baseDirectory)
+        {
+            try
+            {
+                if (OnnxBoardRecognizer.ContainsInvalidPathText(pathOrRelative))
+                    return pathOrRelative;
+
+                string combined = System.IO.Path.IsPathRooted(pathOrRelative)
+                    ? pathOrRelative
+                    : System.IO.Path.Combine(baseDirectory, pathOrRelative);
+                return System.IO.Path.GetFullPath(combined);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException
+                or System.Security.SecurityException or IOException)
+            {
+                return pathOrRelative;
+            }
         }
 
         private bool TryEnsureOnnxRecognizer(out string? errorReason)
         {
             string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
-            var (modelPath, usedFallback) = ResolveOnnxModelPath(_settings.OnnxModelPath, baseDirectory);
-            if (usedFallback)
+            var (modelPath, usedFallback, configuredInvalid) = ResolveOnnxModelPath(_settings.OnnxModelPath, baseDirectory);
+            if (configuredInvalid)
+                _logger.Warn($"Invalid OnnxModelPath '{_settings.OnnxModelPath}'; falling back to '{modelPath}'.");
+            else if (usedFallback)
                 _logger.Info($"ONNX model resolved to {modelPath} (configured: '{_settings.OnnxModelPath}').");
 
             try
@@ -164,7 +192,9 @@ namespace ChGhost
                     }
 
                     _logger.Info($"ONNX model changed: {_onnxRecognizer.ModelPath} -> {modelPath}. Reloading recognizer.");
-                    _onnxRecognizer.Dispose();
+                    // Потокобезопасный lifetime: старый recognizer уходит в отставку и освобождается
+                    // строго ПОСЛЕ завершения активных задач скана/калибровки, удерживающих его snapshot.
+                    RetireOnnxRecognizer(_onnxRecognizer);
                     _onnxRecognizer = null;
                 }
 
@@ -177,6 +207,41 @@ namespace ChGhost
                 _logger.Warn($"ONNX recognizer could not be initialized: {ex.Message}. Falling back to TemplateRecognizer.");
                 errorReason = ex.Message;
                 return false;
+            }
+        }
+
+        private static void DisposeOnnxRecognizerSafely(OnnxBoardRecognizer recognizer)
+        {
+            try
+            {
+                recognizer.Dispose();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Trace.WriteLine($"Unable to dispose retired ONNX recognizer: {ex}");
+            }
+        }
+
+        private void RetireOnnxRecognizer(OnnxBoardRecognizer retired)
+        {
+            _retiredRecognizers.Retire(retired);
+            // Асинхронное освобождение после завершения in-flight задач скана/калибровки.
+            // Никаких .Wait()/.Result на UI-потоке: fire-and-forget await с внутренним таймаутом.
+            _ = DrainRetiredRecognizersAsync();
+        }
+
+        private async Task DrainRetiredRecognizersAsync()
+        {
+            try
+            {
+                await _retiredRecognizers.DisposeRetiredWhenIdleAsync(
+                    () => Task.WhenAll(
+                        _activeScanTask ?? Task.CompletedTask,
+                        _activeCalibrationTask ?? Task.CompletedTask));
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"Retired ONNX recognizer disposal deferred: {ex.Message}");
             }
         }
 
@@ -195,15 +260,57 @@ namespace ChGhost
 
         private string GetActiveDbFileName() => $"board_auto_v13_p{_activeProfile}.json";
 
+        internal static (string Path, bool UsedFallback) ResolveEnginePathSafe(string configured, string baseDirectory)
+        {
+            const string defaultEngineRelativePath = "stockfish.exe";
+            try
+            {
+                if (string.IsNullOrWhiteSpace(configured) || configured.Contains('\0')
+                    || configured.IndexOfAny(System.IO.Path.GetInvalidPathChars()) >= 0)
+                {
+                    return (System.IO.Path.Combine(baseDirectory, defaultEngineRelativePath), UsedFallback: true);
+                }
+
+                string combined = System.IO.Path.IsPathRooted(configured)
+                    ? configured
+                    : System.IO.Path.Combine(baseDirectory, configured);
+                return (System.IO.Path.GetFullPath(combined), UsedFallback: false);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException
+                or System.Security.SecurityException or IOException)
+            {
+                // Битый путь к движку: откат к stockfish.exe рядом с приложением без падения запуска.
+                return (System.IO.Path.Combine(baseDirectory, defaultEngineRelativePath), UsedFallback: true);
+            }
+        }
+
         private string ResolveEnginePath(string configured)
         {
-            if (System.IO.Path.IsPathRooted(configured))
-                return configured;
-            return System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, configured);
+            var (resolvedPath, usedFallback) = ResolveEnginePathSafe(configured, AppDomain.CurrentDomain.BaseDirectory);
+            if (usedFallback && !string.IsNullOrWhiteSpace(configured))
+                _logger.Warn($"Invalid EngineExecutablePath '{configured}'; falling back to '{resolvedPath}'.");
+            return resolvedPath;
         }
+
+        /// <summary>Интервал сканирования во время [OCCLUSION]: сниженная частота вместо обычных 120/450 мс.</summary>
+        private const int OcclusionBackoffIntervalMs = 400;
+
+        /// <summary>
+        /// Интервал сканирования при перекрытии: не меньше обычного пресета, чтобы
+        /// backoff никогда не ускорял скан (Rapid 450 мс) и не игнорировал пользовательские значения.
+        /// </summary>
+        internal static int ComputeOcclusionScanIntervalMs(bool isBlitzTurboMode, int blitzMs, int rapidMs) =>
+            Math.Max(isBlitzTurboMode ? blitzMs : rapidMs, OcclusionBackoffIntervalMs);
+
+        private TimeSpan GetOcclusionBackoffInterval() =>
+            TimeSpan.FromMilliseconds(ComputeOcclusionScanIntervalMs(
+                _isBlitzTurboMode,
+                _settings.ScanIntervalBlitzMs,
+                _settings.ScanIntervalRapidMs));
 
         private void ApplySpeedPreset()
         {
+            _occlusionBackoffActive = false;
             _scanTimer.Interval = _isBlitzTurboMode
                 ? TimeSpan.FromMilliseconds(_settings.ScanIntervalBlitzMs)
                 : TimeSpan.FromMilliseconds(_settings.ScanIntervalRapidMs);
@@ -248,9 +355,32 @@ namespace ChGhost
             (4, 0x34, "Alt+4"), (5, 0x35, "Alt+5"), (6, 0x53, "Alt+S"),
             (7, 0x43, "Alt+C"), (8, 0x48, "Alt+H"), (9, 0x51, "Alt+Q"),
             (10, 0x52, "Alt+R"), (11, 0x44, "Alt+D"), (12, 0x46, "Alt+F"),
-            (13, 0x47, "Alt+G"), (14, 0x42, "Alt+B"), (15, 0x45, "Alt+E"),
+            (13, 0x56, "Alt+V"), (14, 0x42, "Alt+B"), (15, 0x45, "Alt+E"),
             (16, 0x50, "Alt+P"), (17, 0x54, "Alt+T"), (18, 0x4D, "Alt+M")
         ];
+
+        internal delegate bool TryRegisterHotKey(uint key, out int errorCode);
+
+        internal readonly record struct HotkeyRegistrationResult(
+            bool Success,
+            bool UsedFallback,
+            string Name,
+            int PrimaryErrorCode,
+            int FallbackErrorCode);
+
+        internal static HotkeyRegistrationResult RegisterHotKeyWithFallback(
+            (int Id, uint Key, string Name) hotkey,
+            (uint Key, string Name) fallback,
+            TryRegisterHotKey tryRegister)
+        {
+            if (tryRegister(hotkey.Key, out int primaryErrorCode))
+                return new HotkeyRegistrationResult(true, false, hotkey.Name, 0, 0);
+
+            if (tryRegister(fallback.Key, out int fallbackErrorCode))
+                return new HotkeyRegistrationResult(true, true, fallback.Name, primaryErrorCode, 0);
+
+            return new HotkeyRegistrationResult(false, false, hotkey.Name, primaryErrorCode, fallbackErrorCode);
+        }
 
         internal static string BuildHotkeyRegistrationWarning(IReadOnlyList<string> failedHotkeys)
         {
@@ -269,6 +399,31 @@ namespace ChGhost
             var failed = new List<string>();
             foreach (var hotkey in GetHotkeyDefinitions())
             {
+                if (hotkey.Id == 13)
+                {
+                    var registration = RegisterHotKeyWithFallback(
+                        hotkey,
+                        (0x58, "Alt+X"),
+                        (uint key, out int errorCode) => Win32Interop.TryRegisterHotKey(
+                            hwnd,
+                            hotkey.Id,
+                            Win32Interop.ModAlt | Win32Interop.MOD_NOREPEAT,
+                            key,
+                            out errorCode));
+
+                    if (registration.Success)
+                    {
+                        _registeredHotkeys.Add(hotkey.Id);
+                        if (registration.UsedFallback)
+                            _logger.Info($"RegisterHotKey failed for {hotkey.Name}; Win32 error {registration.PrimaryErrorCode}. Using fallback {registration.Name}.");
+                        continue;
+                    }
+
+                    failed.Add($"{hotkey.Name}/Alt+X");
+                    _logger.Warn($"RegisterHotKey failed for {hotkey.Name} and Alt+X; Win32 errors {registration.PrimaryErrorCode} and {registration.FallbackErrorCode}.");
+                    continue;
+                }
+
                 if (Win32Interop.TryRegisterHotKey(
                         hwnd,
                         hotkey.Id,
@@ -950,6 +1105,8 @@ namespace ChGhost
         private void InvalidateScanState(bool requestRescan = false, bool forceCalculate = false)
         {
             Interlocked.Increment(ref _stateVersion);
+            // Смена настроек/профиля/режима и явный ручной пересчёт (Alt+R) инвалидируют кэш Stockfish.
+            _engineResultCache.Invalidate();
             try { _scanCts?.Cancel(); } catch { }
 
             if (requestRescan && !_shutdownStarted)
@@ -1054,9 +1211,8 @@ namespace ChGhost
                 _settings.FullStrength,
                 _settings.TargetElo,
                 IsUsingOnnxRecognizer);
-            HeaderText.Foreground = _isRunning
-                ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(0, 255, 136))
-                : new SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 200, 60));
+            // Замороженные кисти: во время [OCCLUSION] UpdateUI не создаёт новые SolidColorBrush на каждый тик.
+            HeaderText.Foreground = _isRunning ? RunningHeaderBrush : PausedHeaderBrush;
 
             if (customStatus != null)
             {
@@ -1303,6 +1459,10 @@ namespace ChGhost
                 InvalidateScanState();
                 ResetBoardTracking();
                 ClearGraphics();
+                // Возобновление после паузы всегда стартует с обычного интервала сканирования
+                // (сброс возможного occlusion-backoff до первого тика).
+                if (_occlusionBackoffActive)
+                    ApplySpeedPreset();
                 _scanTimer.Start();
                 _ = RunScanAndSuggestAsync(forceCalculate: true);
             }
@@ -1310,6 +1470,8 @@ namespace ChGhost
             {
                 InvalidateScanState();
                 _scanTimer.Stop();
+                if (_occlusionBackoffActive)
+                    ApplySpeedPreset();
                 CancelHumanDelay();
                 ClearGraphics();
             }
@@ -1641,10 +1803,24 @@ namespace ChGhost
                     _lastMoveIsCastling = false;
                     _advisorMoves.Clear();
                     ClearGraphics();
+                    UpdateUI("Доска перекрыта");
                 }
-                UpdateUI("Доска перекрыта");
+
+                // Лёгкий backoff интервала сканирования во время occlusion (не меньше пресета):
+                // меньше CPU/GC-нагруз; при появлении окна интервал мгновенно восстанавливается ниже.
+                if (!_occlusionBackoffActive)
+                {
+                    _occlusionBackoffActive = true;
+                    _scanTimer.Interval = GetOcclusionBackoffInterval();
+                }
                 await MaybeUnloadIdleEngineAsync();
                 return;
+            }
+
+            if (_occlusionBackoffActive)
+            {
+                _occlusionBackoffActive = false;
+                ApplySpeedPreset();
             }
 
             if (gate.ShouldSkipCapture)
@@ -1687,15 +1863,27 @@ namespace ChGhost
                         {
                             _logger.Info("Board is occluded; pausing board scans.");
                             _lastBoardVisible = false;
+                            ClearGraphics();
+                            UpdateUI("Доска не видна — анализ приостановлен.");
+                        }
+
+                        // Backoff и при визуальной перекрытости доски (checkerboard не найден).
+                        if (!_occlusionBackoffActive)
+                        {
+                            _occlusionBackoffActive = true;
+                            _scanTimer.Interval = GetOcclusionBackoffInterval();
                         }
                         _lastBestMove = "";
                         _lastMoveRussianText = "";
                         _lastMoveIsCastling = false;
                         _advisorMoves.Clear();
-                        ClearGraphics();
-                        UpdateUI("Доска не видна — анализ приостановлен.");
                         await MaybeUnloadIdleEngineAsync();
                         return;
+                    }
+                    if (_occlusionBackoffActive)
+                    {
+                        _occlusionBackoffActive = false;
+                        ApplySpeedPreset();
                     }
                     _lastBoardVisible = true;
 
@@ -1843,6 +2031,61 @@ namespace ChGhost
                 int appliedDelayMs = 0;
                 int pvCount = 1;
                 int pickIndex = 1;
+
+                // Кэш последнего результата Stockfish по составному ключу (fullFen + все влияющие
+                // параметры поиска/режима): после [OCCLUSION] и при RecoveryJustCompleted не гоняем
+                // движок повторно на 12 потоках, если позиция и конфигурация не изменились.
+                // Alt+R (forceCalculate) и смена настроек/профиля/режима (в составе ключа)
+                // обходят/инвалидируют кэш. Авторитетный bestmove переиспользуется без изменений.
+                var engineCacheKey = EngineResultCacheKey.BuildKey(
+                    fullFen,
+                    moveTimeMs,
+                    useMultiPv,
+                    requestedMultiPv,
+                    playAsBlackSnap,
+                    _settings,
+                    _activeProfile,
+                    _isBlitzTurboMode);
+                EngineResultSnapshot? cachedSnapshot = null;
+                bool engineCacheHit = !forceCalculate
+                    && _engineResultCache.TryGet(engineCacheKey, out cachedSnapshot);
+                if (engineCacheHit)
+                {
+                    bestMove = cachedSnapshot!.BestMove;
+                    candidates = cachedSnapshot.Candidates;
+                    pvCount = cachedSnapshot.PvCount;
+                    pickIndex = cachedSnapshot.PickIndex;
+                    foreach (string alt in cachedSnapshot.AdvisorMoves)
+                        _advisorMoves.Add(alt);
+                    _logger.Info($"[CACHE] Reusing Stockfish result (pv={pvCount}, pick=#{pickIndex}) for unchanged position fen={fullFen}.");
+
+                    // Повторяем применённый ранее pre-hint delay (Alt+T): кэш переиспользует
+                    // расчёт движка, но не должен превращать отложенную подсказку в мгновенную.
+                    if (!forceCalculate && _settings.HumanPacingEnabled && cachedSnapshot.AppliedDelayMs > 0)
+                    {
+                        var delayCts = CancellationTokenSource.CreateLinkedTokenSource(scanToken);
+                        _humanDelayCts = delayCts;
+                        try
+                        {
+                            await Task.Delay(cachedSnapshot.AppliedDelayMs, delayCts.Token);
+                        }
+                        catch (OperationCanceledException) when (!_appLifetimeCts.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        finally
+                        {
+                            if (ReferenceEquals(_humanDelayCts, delayCts))
+                                _humanDelayCts = null;
+                            delayCts.Dispose();
+                        }
+                        if (IsStale() || _activeFen != fullFen || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
+                            return;
+                        appliedDelayMs = cachedSnapshot.AppliedDelayMs;
+                    }
+                }
+                else
+                {
                 var sfStopwatch = System.Diagnostics.Stopwatch.StartNew();
                 if (useMultiPv)
                 {
@@ -1909,6 +2152,10 @@ namespace ChGhost
                 }
 
                 _logger.Info($"[MOVE] black={playAsBlackSnap} | inferMs={inferMs:F1} | dirty={dirtyCount} | sfMs={sfStopwatch.Elapsed.TotalMilliseconds:F1} | delayMs={appliedDelayMs} | pv={pvCount} | pick=#{pickIndex} | fen={fullFen} | best={bestMove}");
+                _engineResultCache.Store(
+                    engineCacheKey,
+                    new EngineResultSnapshot(bestMove, candidates, pvCount, pickIndex, _advisorMoves.ToArray(), appliedDelayMs));
+                }
 
                 if (IsStale() || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
                     return;
@@ -2166,6 +2413,8 @@ namespace ChGhost
         }
 
         private static readonly SolidColorBrush ArrowOutlineBrush = CreateFrozenBrush(System.Windows.Media.Color.FromArgb(204, 0, 0, 0));
+        private static readonly SolidColorBrush RunningHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(0, 255, 136));
+        private static readonly SolidColorBrush PausedHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(255, 200, 60));
 
         private static SolidColorBrush CreateFrozenBrush(System.Windows.Media.Color color)
         {
@@ -2322,6 +2571,8 @@ namespace ChGhost
                         _directCaptureWindowBitmap = null;
                         _onnxRecognizer?.Dispose();
                         _onnxRecognizer = null;
+                        // Отставшие recognizer'ы (смена модели при живых in-flight задачах) освобождаем при Shutdown.
+                        _retiredRecognizers.DisposeAll();
                     }
                 }
                 catch { }

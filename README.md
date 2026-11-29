@@ -1,13 +1,13 @@
-# ChGhost v2.3.1
+# ChGhost v2.4.0
 
 ChGhost is a Windows x64 WPF educational chess overlay trainer for position analysis. It captures the board region, recognizes pieces with ONNX computer vision, validates the resulting FEN, and queries Stockfish over UCI.
 
 ## Features
 
-- **ONNX vision**: `TinyChessPieceNet` 48x48 (~0.46 MB) with dirty-square gating and cached unchanged-frame results (max tile size `256`). Model resolution is automatic: an existing custom `OnnxModelPath` always wins; otherwise `models\pieces_64x64_universal.onnx` is preferred when present, falling back to `models\pieces_48x48_tiny.onnx` (legacy `pieces_64x64.onnx` supported). The loaded model file and its `tileSize` are logged at startup and on `Alt+M` switches, and the recognizer reloads live if the resolved model changes.
+- **ONNX vision**: `TinyChessPieceNet` 48x48 (~0.46 MB) with dirty-square gating, cached unchanged-frame results (max tile size `256`), and a byte-compare fast path that skips the 512×512 resize and inference entirely when the raw source frame is pixel-identical. The universal `pieces_64x64_universal.onnx` (~3.9 MB) is bundled with the repository and the publish output. Model resolution is automatic: an existing custom `OnnxModelPath` always wins; otherwise `models\pieces_64x64_universal.onnx` is preferred when present, falling back to `models\pieces_48x48_tiny.onnx` (legacy `pieces_64x64.onnx` supported). The loaded model file and its `tileSize` are logged at startup and on `Alt+M` switches, and the recognizer reloads live if the resolved model changes (the previous recognizer is retired and disposed only after in-flight scans/calibrations finish).
 - **Confidence Gate**: frames with `MeanConfidence < 0.72` are skipped; the style warning appears only after 3 consecutive low-confidence frames.
-- **Board detection**: `BoardPresenceChecker` occlusion guard, `AutoBoardDetector`, and `playAsBlack` auto-detection with cache reprojection. Window tracking is resilient to `Alt+Tab`: the bound target `HWND` is followed via `WindowBoardTracker` (Z-order occlusion check with a strict `>15%` union threshold, minimized/`-32000` coordinate guard, `HWND` loss detection), and `CaptureTargetWindowDirect` can capture the target window via `PrintWindow` even while covered.
-- **Engine**: asynchronous Stockfish UCI in a Job Object, FEN boundary validation, and idle auto-unload. In `FullStrength` mode (`true` by default), startup sets `UCI_LimitStrength = false`, `Skill Level = 20`, `Threads = Math.Clamp(Math.Max(1, ProcessorCount - 1), 1, 12)`, and `Hash >= 256` MB.
+- **Board detection**: `BoardPresenceChecker` occlusion guard, `AutoBoardDetector`, and `playAsBlack` auto-detection with cache reprojection. Window tracking is resilient to `Alt+Tab`: the bound target `HWND` is followed via `WindowBoardTracker` (Z-order occlusion check with a strict `>15%` union threshold, minimized/`-32000` coordinate guard, `HWND` loss detection), and `CaptureTargetWindowDirect` can capture the target window via `PrintWindow` even while covered. During `[OCCLUSION]` the scan interval backs off to ~400 ms, status updates fire only on state transitions, and frozen brushes/reused buffers keep the tick loop allocation-light.
+- **Engine**: asynchronous Stockfish UCI in a Job Object, FEN boundary validation, and idle auto-unload. In `FullStrength` mode (`true` by default), startup sets `UCI_LimitStrength = false`, `Skill Level = 20`, `Threads = Math.Clamp(Math.Max(1, ProcessorCount - 1), 1, 12)`, and `Hash >= 256` MB. A lightweight last-result cache keyed by `fullFen` + all influencing search/mode parameters avoids re-running Stockfish for unchanged positions after `[OCCLUSION]` or recovery; `Alt+R` and any settings/profile/mode change bypass or invalidate it. Engine stdout is read through a bounded channel (4096 lines, 16 KB per line) with automatic termination of a flooding process.
 - **Overlay**: `PerMonitorV2` DPI, click-through layered window, `WDA_EXCLUDEFROMCAPTURE`, `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, hidden from the taskbar; single closed `StreamGeometry` `Path` arrows mapped center-to-center via `OverlayCanvas.PointFromScreen` without vertical offset.
 - **Analysis modes**:
   - **Precision mode** (`MultiPV = 1` via `GetBestMoveAsync`, returning `PV #1`): active in `FullStrength` whenever advisor arrows are disabled, or when advisor mode (`Alt+H`, `StealthHumanize`) is off, or when both `ShowAdvisorArrows` and pre-hint delay (`Alt+T`, `HumanPacingEnabled`) are off, or `MultiPvCount <= 1`.
@@ -31,7 +31,7 @@ ChGhost is a Windows x64 WPF educational chess overlay trainer for position anal
 | `Alt + B` | Toggle Blitz / Rapid timing preset |
 | `Alt + E` | Toggle full strength / `TargetElo` |
 | `Alt + P` | Switch profile (1–3) |
-| `Alt + G` | Hide / show overlay graphics |
+| `Alt + V` | Hide / show overlay graphics (falls back to `Alt + X` if registration fails) |
 | `Alt + 4` | Select piece class for manual template fix (`Template` mode) |
 | `Alt + 5` | Reset calibration for active profile |
 | `Alt + Q` | Quit (uses `MOD_NOREPEAT`; falls back to `Alt + F4` notice if registration fails) |
@@ -67,7 +67,7 @@ dotnet test -c Release
 dotnet publish .\ChGhost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:SatelliteResourceLanguages=ru -o .\Release_Build
 ```
 
-`models\pieces_48x48_tiny.onnx` is copied to the output/publish directory by the project; drop a trained `models\pieces_64x64_universal.onnx` next to it and it is picked up automatically. Keep `stockfish.exe` next to `ChGhost.exe` or configure `EngineExecutablePath`. `Release_Build/` is gitignored.
+`models\pieces_48x48_tiny.onnx` and `models\pieces_64x64_universal.onnx` are tracked in the repository and copied to the output/publish directory by the project; a custom `OnnxModelPath` still wins when the file exists. Keep `stockfish.exe` next to `ChGhost.exe` or configure `EngineExecutablePath`. `Release_Build/` is gitignored.
 
 ## ML pipeline
 

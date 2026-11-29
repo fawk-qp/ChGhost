@@ -29,3 +29,4 @@ ml/real_boards/*
 logs/
 models/*.onnx
 !models/pieces_48x48_tiny.onnx
+!models/pieces_64x64_universal.onnx

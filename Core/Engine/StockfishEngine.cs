@@ -24,6 +24,18 @@ public sealed class StockfishEngine : IChessEngine
     private volatile bool _isSearching;
     private StreamWriter? _stdin;
 
+    /// <summary>Ёмкость bounded-канала stdout: обычный MultiPV-вывод Stockfish никогда не заполняет его,
+    /// но runaway-флуд битого процесса детектируется и терминируется.</summary>
+    internal const int OutputChannelCapacity = 4096;
+
+    /// <summary>Лимит длины одной строки stdout (защита от мегабайтных info-строк битых сборок).</summary>
+    internal const int MaxLineLength = 16 * 1024;
+
+    private int _stdoutOverflowKillCount;
+
+    /// <summary>Диагностический счётчик: сколько раз bounded-канал был переполнен и процесс движка был завершён.</summary>
+    internal int StdoutOverflowKillCount => _stdoutOverflowKillCount;
+
     public StockfishEngine(string executablePath, AppSettings settings, IAppLogger logger)
     {
         _executablePath = executablePath;
@@ -218,7 +230,12 @@ public sealed class StockfishEngine : IChessEngine
             job.Assign(process);
             _process = process;
             _job = job;
-            _output = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+            _output = Channel.CreateBounded<string>(new BoundedChannelOptions(OutputChannelCapacity)
+            {
+                SingleReader = true,
+                SingleWriter = true,
+                FullMode = BoundedChannelFullMode.Wait
+            });
             _outputReader = ReadOutputAsync(process, _output.Writer);
             _stdin = process.StandardInput;
             await WriteCommandAsync("uci", cancellationToken).ConfigureAwait(false);
@@ -409,7 +426,8 @@ public sealed class StockfishEngine : IChessEngine
         return ordered;
     }
 
-    private async Task ReadOutputAsync(Process process, ChannelWriter<string> writer)
+    /// <summary>internal для юнит-тестирования переполнения bounded-канала stdout.</summary>
+    internal async Task ReadOutputAsync(Process process, ChannelWriter<string> writer)
     {
         try
         {
@@ -420,7 +438,16 @@ public sealed class StockfishEngine : IChessEngine
                     break;
                 if (line.StartsWith("info string CRITICAL ERROR", StringComparison.Ordinal))
                     _logger.Error(line);
-                await writer.WriteAsync(line).ConfigureAwait(false);
+                line = TruncateLine(line);
+                if (!writer.TryWrite(line))
+                {
+                    // Bounded-канал переполнен: движок флудит stdout быстрее, чем его кто-либо читает.
+                    Interlocked.Increment(ref _stdoutOverflowKillCount);
+                    _logger.Error($"Stockfish stdout overflowed the bounded buffer ({OutputChannelCapacity} lines); terminating the engine process.");
+                    writer.TryComplete(new InvalidOperationException("Stockfish flooded its stdout and exceeded the bounded output buffer."));
+                    TerminateFloodedProcess(process);
+                    return;
+                }
             }
             writer.TryComplete(process.HasExited
                 ? new InvalidOperationException($"Stockfish exited with code {process.ExitCode}.")
@@ -430,6 +457,22 @@ public sealed class StockfishEngine : IChessEngine
         {
             _logger.Error("Error while reading Stockfish output.", ex);
             writer.TryComplete(ex);
+        }
+    }
+
+    internal static string TruncateLine(string line) =>
+        string.IsNullOrEmpty(line) || line.Length <= MaxLineLength ? line : line[..MaxLineLength];
+
+    private void TerminateFloodedProcess(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _logger.Error("Unable to terminate the flooding Stockfish process.", ex);
         }
     }
 

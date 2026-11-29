@@ -95,10 +95,10 @@ public sealed class AppSettings
             "template" => "Template",
             _ => "Auto"
         };
-        OnnxModelPath = string.IsNullOrWhiteSpace(OnnxModelPath)
+        OnnxModelPath = string.IsNullOrWhiteSpace(OnnxModelPath) || OnnxModelPath.Contains('\0')
             ? "models/pieces_48x48_tiny.onnx"
             : OnnxModelPath.Trim();
-        EngineExecutablePath = string.IsNullOrWhiteSpace(EngineExecutablePath)
+        EngineExecutablePath = string.IsNullOrWhiteSpace(EngineExecutablePath) || EngineExecutablePath.Contains('\0')
             ? "stockfish.exe"
             : EngineExecutablePath.Trim();
         EngineIdleUnloadSeconds = Math.Clamp(EngineIdleUnloadSeconds, 0, 86_400);

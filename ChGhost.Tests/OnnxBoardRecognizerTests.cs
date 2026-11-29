@@ -1,3 +1,5 @@
+using System.Drawing;
+using ChGhost.Core.Models;
 using ChGhost.Core.Vision;
 
 namespace ChGhost.Tests;
@@ -287,6 +289,109 @@ public class OnnxBoardRecognizerTests
 
         var veryLow = new ChGhost.Core.Models.BoardRecognitionResult(grid, probs, new double[8, 8], "fen", 0.71, 0.25);
         Assert.True(OnnxBoardRecognizer.IsLowConfidence(veryLow));
+    }
+
+    [Fact]
+    public void Recognize_IdenticalSourceFrameIsFastPathedWithoutResizeOrInference()
+    {
+        string? modelPath = FindTinyModel();
+        if (modelPath is null)
+            return;
+
+        using var recognizer = new OnnxBoardRecognizer(modelPath);
+        using Bitmap board = CreateCheckerboardBitmap(512);
+
+        BoardRecognitionResult first = recognizer.Recognize(board, playAsBlack: false);
+        Assert.True(recognizer.LastBoardVisible);
+        Assert.False(recognizer.LastFrameFastPathed);
+
+        BoardRecognitionResult second = recognizer.Recognize(board, playAsBlack: false);
+        Assert.True(recognizer.LastFrameFastPathed);
+        Assert.Equal(0, recognizer.LastDirtySquareCount);
+        Assert.Equal(first.RawFen, second.RawFen);
+        Assert.Equal(first.MeanConfidence, second.MeanConfidence);
+    }
+
+    [Fact]
+    public void Recognize_ChangedPixelOrSizeOrSideSkipsTheFastPath()
+    {
+        string? modelPath = FindTinyModel();
+        if (modelPath is null)
+            return;
+
+        using var recognizer = new OnnxBoardRecognizer(modelPath);
+        using Bitmap board = CreateCheckerboardBitmap(512);
+        recognizer.Recognize(board, playAsBlack: false);
+
+        // A solid 16x16 block inside one tile -> MAD threshold is exceeded -> at least one dirty tile.
+        using (Graphics g = Graphics.FromImage(board))
+        using (var brush = new SolidBrush(System.Drawing.Color.FromArgb(255, 0, 0, 255)))
+        {
+            g.FillRectangle(brush, 4, 4, 16, 16);
+        }
+        recognizer.Recognize(board, playAsBlack: false);
+        Assert.False(recognizer.LastFrameFastPathed);
+        Assert.True(recognizer.LastDirtySquareCount > 0);
+
+        // Identical again -> fast path resumes.
+        BoardRecognitionResult afterChange = recognizer.Recognize(board, playAsBlack: false);
+        Assert.True(recognizer.LastFrameFastPathed);
+        Assert.Equal(afterChange.RawFen, recognizer.Recognize(board, playAsBlack: false).RawFen);
+
+        // Changed side -> fast path must not trigger.
+        recognizer.Recognize(board, playAsBlack: true);
+        Assert.False(recognizer.LastFrameFastPathed);
+
+        // Changed source size -> fast path must not trigger.
+        using Bitmap smaller = CreateCheckerboardBitmap(256);
+        recognizer.Recognize(smaller, playAsBlack: true);
+        Assert.False(recognizer.LastFrameFastPathed);
+    }
+
+    [Fact]
+    public void Recognize_InvalidateCacheResetsTheFastPath()
+    {
+        string? modelPath = FindTinyModel();
+        if (modelPath is null)
+            return;
+
+        using var recognizer = new OnnxBoardRecognizer(modelPath);
+        using Bitmap board = CreateCheckerboardBitmap(512);
+        recognizer.Recognize(board, playAsBlack: false);
+
+        recognizer.InvalidateCache();
+        recognizer.Recognize(board, playAsBlack: false);
+
+        Assert.False(recognizer.LastFrameFastPathed);
+    }
+
+    private static string? FindTinyModel()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            string candidate = Path.Combine(directory.FullName, "models", "pieces_48x48_tiny.onnx");
+            if (File.Exists(candidate))
+                return candidate;
+            directory = directory.Parent!;
+        }
+        return null;
+    }
+
+    private static Bitmap CreateCheckerboardBitmap(int size)
+    {
+        var bitmap = new Bitmap(size, size);
+        using Graphics g = Graphics.FromImage(bitmap);
+        int tile = size / 8;
+        for (int sr = 0; sr < 8; sr++)
+        for (int sc = 0; sc < 8; sc++)
+        {
+            using var brush = new SolidBrush(((sr + sc) & 1) == 0
+                ? System.Drawing.Color.FromArgb(235, 235, 235)
+                : System.Drawing.Color.FromArgb(60, 60, 60));
+            g.FillRectangle(brush, sc * tile, sr * tile, tile, tile);
+        }
+        return bitmap;
     }
 
     private static char[,] CreateGridFromRows(params string[] rows)

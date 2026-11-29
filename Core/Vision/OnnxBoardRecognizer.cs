@@ -58,6 +58,18 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
     private int _ticksSinceFullRefresh;
     private bool _disposed;
 
+    // Быстрый пропуск: сырые пиксели исходного кадра (до ресайза 512x512).
+    private byte[] _srcFrameBuffer = Array.Empty<byte>();
+    private byte[] _prevSrcFrameBuffer = Array.Empty<byte>();
+    private int _srcWidth;
+    private int _srcHeight;
+    private int _srcBytesPerPixel;
+    private System.Drawing.Imaging.PixelFormat _srcPixelFormat;
+    private bool _hasPrevSrcFrame;
+
+    /// <summary>Диагностика: последний кадр был пропущен побайтовым сравнением исходных пикселей без ресайза и инференса.</summary>
+    internal bool LastFrameFastPathed { get; private set; }
+
     public OnnxBoardRecognizer(string modelPath, IAppLogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(modelPath))
@@ -114,6 +126,11 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
             ? DefaultModelRelativePath
             : configuredPath.Trim();
 
+        // Битые пути (NUL-байты, недопустимые символы, чрезмерная длина) не должны
+        // рушить разрешение модели — вместо этого используется выбор по умолчанию.
+        if (ContainsInvalidPathText(configured))
+            configured = DefaultModelRelativePath;
+
         string configuredFull = ResolveFullPath(configured, baseDirectory);
         string defaultFull = ResolveFullPath(DefaultModelRelativePath, baseDirectory);
         bool isDefaultSelection = string.Equals(configuredFull, defaultFull, StringComparison.OrdinalIgnoreCase);
@@ -138,11 +155,31 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
 
     private static string ResolveFullPath(string pathOrRelative, string baseDirectory)
     {
-        string combined = Path.IsPathRooted(pathOrRelative)
-            ? pathOrRelative
-            : Path.Combine(baseDirectory, pathOrRelative);
-        return Path.GetFullPath(combined);
+        try
+        {
+            string combined = Path.IsPathRooted(pathOrRelative)
+                ? pathOrRelative
+                : Path.Combine(baseDirectory, pathOrRelative);
+            return Path.GetFullPath(combined);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException
+            or System.Security.SecurityException or IOException)
+        {
+            // Невалидный путь не должен валить запуск: возвращаем «сырую» форму,
+            // последующая проверка File.Exists безопасно откатится к модели по умолчанию.
+            return pathOrRelative;
+        }
     }
+
+    internal static bool ContainsInvalidPathText(string path) =>
+        path.Length > MaxConfiguredPathTextLength
+        || path.Contains('\0')
+        || path.IndexOfAny(Path.GetInvalidPathChars()) >= 0;
+
+    /// <summary>Практический предел длины сконфигурированного пути: сверхдлинные значения
+    /// из повреждённого settings.json считаются битыми и откатываются к выбору по умолчанию.</summary>
+    internal const int MaxConfiguredPathTextLength = 2048;
+
     public const double LowConfidenceThreshold = 0.72;
     public double LastInferenceMs { get; private set; }
     public int LastDirtySquareCount { get; private set; }
@@ -163,6 +200,7 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
             _hasCache = false;
             _cachedResult = null;
             _ticksSinceFullRefresh = 0;
+            _hasPrevSrcFrame = false;
         }
     }
 
@@ -307,6 +345,18 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
 
             var sw = Stopwatch.StartNew();
+            LastFrameFastPathed = false;
+
+            // Быстрый пропуск: при полном совпадении исходного кадра и валидном кэше
+            // возвращаем результат без ресайза, checkerboard и MAD (dirty=0).
+            if (TryReuseIdenticalSourceFrame(board, playAsBlack, out BoardRecognitionResult? fastResult))
+            {
+                LastFrameFastPathed = true;
+                sw.Stop();
+                LastInferenceMs = sw.Elapsed.TotalMilliseconds;
+                return fastResult!;
+            }
+
             int stride = CaptureResizedPixels(board);
 
             if (!BoardPresenceChecker.IsCheckerboardPresent(_pixelBuffer, stride, _tileSize))
@@ -374,6 +424,84 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
             LastMeanConfidence = result.MeanConfidence;
             LastMinConfidence = result.MinConfidence;
             return result;
+        }
+    }
+
+    /// <summary>
+    /// Быстрый пропуск до ресайза: сравнивает сырые пиксели входного Bitmap доски
+    /// (LockBits + побайтовое построчное сравнение, без stride-паддинга) с предыдущим
+    /// исходным кадром в переиспользуемом буфере. При полном совпадении, валидном
+    /// кэше (<see cref="_hasCache"/>), отсутствии запроса периодического полного
+    /// рефреша и неизменной стороне возвращает кэшированный результат.
+    /// </summary>
+    private bool TryReuseIdenticalSourceFrame(Bitmap sourceBoard, bool playAsBlack, out BoardRecognitionResult? result)
+    {
+        result = null;
+
+        bool cacheUsable = _hasCache
+            && _cachedResult is not null
+            && _cachedPlayAsBlack == playAsBlack
+            && _ticksSinceFullRefresh < PeriodicFullRefreshTicks;
+
+        BitmapData bmpData = sourceBoard.LockBits(
+            new Rectangle(0, 0, sourceBoard.Width, sourceBoard.Height),
+            ImageLockMode.ReadOnly,
+            sourceBoard.PixelFormat);
+        try
+        {
+            int width = sourceBoard.Width;
+            int height = sourceBoard.Height;
+            int bytesPerPixel = Image.GetPixelFormatSize(sourceBoard.PixelFormat) / 8;
+            if (bytesPerPixel <= 0)
+                return false;
+
+            int rowBytes = width * bytesPerPixel;
+            int totalBytes = rowBytes * height;
+
+            if (width != _srcWidth || height != _srcHeight || bytesPerPixel != _srcBytesPerPixel
+                || sourceBoard.PixelFormat != _srcPixelFormat)
+            {
+                // Смена размеров/формата — эталон предыдущего кадра сбрасывается.
+                _srcWidth = width;
+                _srcHeight = height;
+                _srcBytesPerPixel = bytesPerPixel;
+                _srcPixelFormat = sourceBoard.PixelFormat;
+                _prevSrcFrameBuffer = new byte[totalBytes];
+                _hasPrevSrcFrame = false;
+            }
+
+            if (_srcFrameBuffer.Length < totalBytes)
+                _srcFrameBuffer = new byte[totalBytes];
+
+            IntPtr scan0 = bmpData.Scan0;
+            int stride = bmpData.Stride;
+            for (int y = 0; y < height; y++)
+                Marshal.Copy(IntPtr.Add(scan0, y * stride), _srcFrameBuffer, y * rowBytes, rowBytes);
+
+            bool identical = _hasPrevSrcFrame
+                && _prevSrcFrameBuffer.Length == totalBytes
+                && _srcFrameBuffer.AsSpan(0, totalBytes).SequenceEqual(_prevSrcFrameBuffer.AsSpan(0, totalBytes));
+
+            if (!identical)
+            {
+                Buffer.BlockCopy(_srcFrameBuffer, 0, _prevSrcFrameBuffer, 0, totalBytes);
+                _hasPrevSrcFrame = true;
+                return false;
+            }
+
+            if (!cacheUsable)
+                return false;
+
+            result = _cachedResult;
+            LastDirtySquareCount = 0;
+            _ticksSinceFullRefresh++;
+            LastMeanConfidence = _cachedResult!.MeanConfidence;
+            LastMinConfidence = _cachedResult.MinConfidence;
+            return true;
+        }
+        finally
+        {
+            sourceBoard.UnlockBits(bmpData);
         }
     }
 
