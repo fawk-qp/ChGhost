@@ -1,6 +1,6 @@
-# ChGhost v2.4.1
+# ChGhost v2.4.2
 
-ChGhost is a Windows x64 WPF educational chess overlay trainer for position analysis. It captures the board region, recognizes pieces with ONNX computer vision, validates the resulting FEN, and queries Stockfish over UCI.
+ChGhost is a Windows x64 WPF educational chess overlay trainer for position analysis. It captures the board region, recognizes pieces with ONNX computer vision, validates the resulting FEN, and queries Stockfish over UCI. The application UI (overlay, statuses, and messages) is in Russian; this documentation is in English.
 
 ## Features
 

@@ -99,6 +99,22 @@ public class HotkeyAndRecognizerModeTests
     }
 
     [Fact]
+    public void InvalidKingCountWarningIsDedupedAndRearmedByValidFrame()
+    {
+        (int White, int Black)? lastInvalid = null;
+
+        Assert.True(MainWindow.ShouldLogInvalidKingCount(0, 1, ref lastInvalid));
+        for (int tick = 0; tick < 20; tick++)
+            Assert.False(MainWindow.ShouldLogInvalidKingCount(0, 1, ref lastInvalid));
+
+        Assert.False(MainWindow.ShouldLogInvalidKingCount(1, 1, ref lastInvalid));
+        Assert.Null(lastInvalid);
+        Assert.True(MainWindow.ShouldLogInvalidKingCount(0, 1, ref lastInvalid));
+        Assert.False(MainWindow.ShouldLogInvalidKingCount(0, 1, ref lastInvalid));
+        Assert.True(MainWindow.ShouldLogInvalidKingCount(1, 0, ref lastInvalid));
+    }
+
+    [Fact]
     public void ResolveOnnxModelPathPrefersPrimaryThenFallbackThenReturnsMissingPrimary()
     {
         using var directory = new TemporaryDirectory();

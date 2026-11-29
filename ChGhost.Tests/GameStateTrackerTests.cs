@@ -704,6 +704,237 @@ public class GameStateTrackerTests
         Assert.True(thirdBlitz.ShouldCalculateMove);
     }
 
+    [Fact]
+    public void LoggedKnightMaterializationIsDebouncedUntilFifthFrame()
+    {
+        AssertImpossibleMaterialGrowthWaitsForFifthFrame(
+            "4R1k1/p1nb1pp1/1ppq3p/3p4/3P3Q/2PB3P/PP1N1PP1/6K1",
+            "4n1k1/p2bNpp1/1ppq3p/3p4/3P3Q/2PB3P/PP1N1PP1/6K1",
+            (0, 4, 'n'), (1, 4, 'N'), (1, 2, '1'));
+    }
+
+    [Fact]
+    public void LoggedRookAndKnightMaterializationIsDebouncedUntilFifthFrame()
+    {
+        AssertImpossibleMaterialGrowthWaitsForFifthFrame(
+            "6k1/p4pp1/1p2bn1p/2pp4/3P4/PqP2BNP/1P1Q1PPK/8",
+            "6k1/p4pp1/1p2bn1p/3p4/3n4/PqPR1BNP/1P1Q1PPK/8",
+            (4, 3, 'n'), (5, 3, 'R'), (3, 2, '1'));
+    }
+
+    [Theory]
+    [InlineData('P', 6, 4, 4, 4, 3)]
+    [InlineData('p', 1, 4, 3, 4, 3)]
+    public void PawnGrowthWithDepartureIsDebouncedUntilFifthFrame(
+        char pawn, int fromRow, int fromCol, int toRow, int toCol, int extraPawnCol)
+    {
+        char[,] initial = Board((7, 4, 'K'), (0, 4, 'k'), (fromRow, fromCol, pawn));
+        char[,] grown = Board(
+            (7, 4, 'K'), (0, 4, 'k'),
+            (toRow, toCol, pawn), (fromRow, extraPawnCol, pawn));
+
+        var tracker = new GameStateTracker();
+        tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: false);
+        for (int frame = 1; frame <= 4; frame++)
+            Assert.True(tracker.Update(Recognize(grown), forceCalculate: false, playAsBlack: false).IsDebounced);
+
+        TrackingUpdate fifth = tracker.Update(Recognize(grown), forceCalculate: false, playAsBlack: false);
+        Assert.False(fifth.IsDebounced);
+        Assert.Equal(pawn, fifth.Grid[toRow, toCol]);
+        Assert.Equal(pawn, fifth.Grid[fromRow, extraPawnCol]);
+    }
+
+    [Fact]
+    public void ForceCalculateBypassesImpossibleMaterialGrowthDebounce()
+    {
+        char[,] initial = BoardFromFen("4R1k1/p1nb1pp1/1ppq3p/3p4/3P3Q/2PB3P/PP1N1PP1/6K1");
+        char[,] grown = BoardFromFen("4n1k1/p2bNpp1/1ppq3p/3p4/3P3Q/2PB3P/PP1N1PP1/6K1");
+        var tracker = new GameStateTracker();
+        tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: true);
+
+        TrackingUpdate forced = tracker.Update(Recognize(grown), forceCalculate: true, playAsBlack: true);
+
+        Assert.False(forced.IsDebounced);
+        Assert.Equal('N', forced.Grid[1, 4]);
+    }
+
+    [Theory]
+    [InlineData(true, 'P', 1, 0, 0, 0, 'Q')]
+    [InlineData(false, 'P', 1, 0, 0, 0, 'Q')]
+    [InlineData(true, 'p', 6, 7, 7, 7, 'q')]
+    [InlineData(false, 'p', 6, 7, 7, 7, 'q')]
+    public void PromotionFromPrePromotionRankConfirmsAtNormalFrameThreshold(
+        bool isBlitz, char pawn, int fromRow, int fromCol, int toRow, int toCol, char promoted)
+    {
+        var tracker = new GameStateTracker(
+            requiredStableFrames: GameStateTracker.GetRequiredStableFrames(isBlitz));
+        char[,] initial = Board((7, 4, 'K'), (0, 4, 'k'), (fromRow, fromCol, pawn));
+        char[,] rawPromotion = Board((7, 4, 'K'), (0, 4, 'k'), (toRow, toCol, promoted));
+        tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: false);
+
+        TrackingUpdate update = null!;
+        for (int frame = 1; frame <= tracker.RequiredStableFrames; frame++)
+        {
+            update = tracker.Update(Recognize(rawPromotion), forceCalculate: false, playAsBlack: false);
+            Assert.Equal(frame < tracker.RequiredStableFrames, update.IsDebounced);
+        }
+
+        Assert.Equal(promoted, update.Grid[toRow, toCol]);
+        Assert.Equal('1', update.Grid[fromRow, fromCol]);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void TwoHalfMovePromotionWithPrePromotionPawnUsesNormalFrameThreshold(bool isBlitz, bool whitePromotes)
+    {
+        var tracker = new GameStateTracker(
+            requiredStableFrames: GameStateTracker.GetRequiredStableFrames(isBlitz));
+        char[,] initial = whitePromotes
+            ? Board((7, 4, 'K'), (0, 4, 'k'), (1, 0, 'P'), (0, 7, 'r'))
+            : Board((7, 4, 'K'), (0, 4, 'k'), (6, 0, 'p'), (7, 7, 'R'));
+        char[,] promotedAndReply = whitePromotes
+            ? Board((7, 4, 'K'), (0, 4, 'k'), (0, 0, 'N'), (1, 7, 'r'))
+            : Board((7, 4, 'K'), (0, 4, 'k'), (7, 0, 'n'), (6, 7, 'R'));
+        tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: false);
+
+        TrackingUpdate update = null!;
+        for (int frame = 1; frame <= tracker.RequiredStableFrames; frame++)
+        {
+            update = tracker.Update(Recognize(promotedAndReply), forceCalculate: false, playAsBlack: false);
+            Assert.Equal(frame < tracker.RequiredStableFrames, update.IsDebounced);
+        }
+
+        Assert.Equal(whitePromotes ? 'N' : 'n', update.Grid[whitePromotes ? 0 : 7, 0]);
+        Assert.Equal(whitePromotes ? 'r' : 'R', update.Grid[whitePromotes ? 1 : 6, 7]);
+    }
+
+    [Fact]
+    public void LegalOneDepartureTwoArrivalsTransitionIsNotBlocked()
+    {
+        var tracker = new GameStateTracker();
+        char[,] initial = Board((7, 4, 'K'), (0, 4, 'k'), (5, 5, 'N'), (4, 6, 'b'));
+        char[,] afterNf3E5AndBg4F3 = Board((7, 4, 'K'), (0, 4, 'k'), (3, 4, 'N'), (5, 5, 'b'));
+        tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: false);
+
+        Assert.True(tracker.Update(Recognize(afterNf3E5AndBg4F3), forceCalculate: false, playAsBlack: false).IsDebounced);
+        Assert.True(tracker.Update(Recognize(afterNf3E5AndBg4F3), forceCalculate: false, playAsBlack: false).IsDebounced);
+        TrackingUpdate third = tracker.Update(Recognize(afterNf3E5AndBg4F3), forceCalculate: false, playAsBlack: false);
+
+        Assert.False(third.IsDebounced);
+        Assert.Equal('N', third.Grid[3, 4]);
+        Assert.Equal('b', third.Grid[5, 5]);
+        Assert.Equal('1', third.Grid[4, 6]);
+    }
+
+    [Fact]
+    public void HighConfidenceSameColorCorrectionUnlocksOnFifthFrame()
+    {
+        var tracker = new GameStateTracker();
+        char[,] phantomRook = BoardFromFen("6k1/p4pp1/1p2bn1p/3p4/3R4/PqP2BNP/1P1Q1PPK/8");
+        char[,] correctedPawn = BoardFromFen("6k1/p4pp1/1p2bn1p/3p4/3P4/PqP2BNP/1P1Q1PPK/8");
+        tracker.Update(Recognize(phantomRook), forceCalculate: true, playAsBlack: true);
+
+        Assert.True(tracker.Update(Recognize(correctedPawn), forceCalculate: false, playAsBlack: true).IsDebounced);
+        Assert.True(tracker.Update(Recognize(correctedPawn), forceCalculate: false, playAsBlack: true).IsDebounced);
+        TrackingUpdate third = tracker.Update(Recognize(correctedPawn), forceCalculate: false, playAsBlack: true);
+        TrackingUpdate fourth = tracker.Update(Recognize(correctedPawn), forceCalculate: false, playAsBlack: true);
+        Assert.True(third.IsUnchanged);
+        Assert.True(fourth.IsUnchanged);
+        Assert.Equal('R', third.Grid[4, 3]);
+        Assert.Equal('R', fourth.Grid[4, 3]);
+
+        TrackingUpdate fifth = tracker.Update(Recognize(correctedPawn), forceCalculate: false, playAsBlack: true);
+        Assert.False(fifth.IsDebounced);
+        Assert.False(fifth.IsUnchanged);
+        Assert.Equal('P', fifth.Grid[4, 3]);
+    }
+
+    [Fact]
+    public void SameColorLockNeverReplacesNonKingWithKing()
+    {
+        var tracker = new GameStateTracker();
+        char[,] initial = Board((7, 4, 'K'), (0, 4, 'k'), (4, 3, 'R'));
+        char[,] extraKing = Board((7, 4, 'K'), (0, 4, 'k'), (4, 3, 'K'));
+        tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: false);
+
+        for (int frame = 1; frame <= 4; frame++)
+            tracker.Update(Recognize(extraKing), forceCalculate: false, playAsBlack: false);
+        TrackingUpdate fifth = tracker.Update(Recognize(extraKing), forceCalculate: false, playAsBlack: false);
+
+        Assert.True(fifth.IsUnchanged);
+        Assert.Equal('R', fifth.Grid[4, 3]);
+    }
+
+    [Theory]
+    [InlineData(0.89, -2.0)]
+    [InlineData(0.95, 0.46)]
+    public void SameColorLockRequiresOnnxScoreAndMargin(double newScore, double oldScore)
+    {
+        var tracker = new GameStateTracker();
+        char[,] phantomRook = BoardFromFen("6k1/p4pp1/1p2bn1p/3p4/3R4/PqP2BNP/1P1Q1PPK/8");
+        char[,] correctedPawn = BoardFromFen("6k1/p4pp1/1p2bn1p/3p4/3P4/PqP2BNP/1P1Q1PPK/8");
+        tracker.Update(Recognize(phantomRook), forceCalculate: true, playAsBlack: true);
+        BoardRecognitionResult recognition = Recognize(correctedPawn);
+        recognition.ClassScores[4, 3, (int)PieceClass.WhitePawn] = newScore;
+        recognition.ClassScores[4, 3, (int)PieceClass.WhiteRook] = oldScore;
+
+        for (int frame = 1; frame <= 4; frame++)
+            tracker.Update(recognition, forceCalculate: false, playAsBlack: true);
+        TrackingUpdate fifth = tracker.Update(recognition, forceCalculate: false, playAsBlack: true);
+
+        Assert.True(fifth.IsUnchanged);
+        Assert.Equal('R', fifth.Grid[4, 3]);
+    }
+
+    private static void AssertImpossibleMaterialGrowthWaitsForFifthFrame(
+        string initialFen,
+        string grownFen,
+        params (int Row, int Col, char Piece)[] expected)
+    {
+        var tracker = new GameStateTracker();
+        char[,] initial = BoardFromFen(initialFen);
+        char[,] grown = BoardFromFen(grownFen);
+        tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: true);
+
+        for (int frame = 1; frame <= 4; frame++)
+        {
+            TrackingUpdate debounced = tracker.Update(Recognize(grown), forceCalculate: false, playAsBlack: true);
+            Assert.True(debounced.IsDebounced, $"Frame {frame} should remain debounced.");
+        }
+
+        TrackingUpdate fifth = tracker.Update(Recognize(grown), forceCalculate: false, playAsBlack: true);
+        Assert.False(fifth.IsDebounced);
+        foreach (var piece in expected)
+            Assert.Equal(piece.Piece, fifth.Grid[piece.Row, piece.Col]);
+    }
+
+    private static char[,] BoardFromFen(string fen)
+    {
+        var grid = new char[8, 8];
+        string[] rows = fen.Split('/');
+        Assert.Equal(8, rows.Length);
+        for (int row = 0; row < 8; row++)
+        {
+            int col = 0;
+            foreach (char symbol in rows[row])
+            {
+                if (char.IsDigit(symbol))
+                {
+                    int emptyCount = symbol - '0';
+                    for (int i = 0; i < emptyCount; i++)
+                        grid[row, col++] = '1';
+                }
+                else
+                {
+                    grid[row, col++] = symbol;
+                }
+            }
+            Assert.Equal(8, col);
+        }
+        return grid;
+    }
+
     private static char[,] StartBoard()
     {
         string[] rows =

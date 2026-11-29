@@ -132,12 +132,21 @@ public sealed class GameStateTracker
         bool suppressIncompleteDepartures = !forceCalculate && !isStartingPosition;
         var tracked = StabilizeGridWithTracking(
             recognition.RawGrid,
+            recognition.ClassScores,
             suppressPureArrivals: suppressPureArrivals,
             suppressIncompleteDepartures: suppressIncompleteDepartures);
         if (tracked.IsIncompleteDeparture)
             return CreateDebouncedUpdate(recognition.RawGrid);
 
         char[,] stableGrid = tracked.Grid;
+        if (!forceCalculate
+            && _confirmedGrid != null
+            && _pendingRawStreak < _requiredStableFrames + 2
+            && !ChessHistoryTracker.IsStartingPosition(stableGrid)
+            && HasImpossibleMaterialGrowth(_confirmedGrid, stableGrid))
+        {
+            return CreateDebouncedUpdate(recognition.RawGrid);
+        }
 
         for (int c = 0; c < 8; c++)
         {
@@ -331,6 +340,7 @@ public sealed class GameStateTracker
     private (char[,] Grid, Square? LockedWhiteKing, Square? LockedBlackKing, bool IsIncompleteDeparture)
         StabilizeGridWithTracking(
             char[,] rawGrid,
+            double[,,] classScores,
             bool suppressPureArrivals,
             bool suppressIncompleteDepartures)
     {
@@ -376,7 +386,17 @@ public sealed class GameStateTracker
                     }
                     else if (char.IsUpper(oldPiece) == char.IsUpper(newPiece))
                     {
-                        stabilized[r, c] = oldPiece;
+                        int newClassIndex = Array.IndexOf(PieceTypes, newPiece) + 1;
+                        int oldClassIndex = Array.IndexOf(PieceTypes, oldPiece) + 1;
+                        double newScore = classScores[r, c, newClassIndex];
+                        double oldScore = classScores[r, c, oldClassIndex];
+                        bool acceptHighConfidenceCorrection = oldPiece != 'K' && oldPiece != 'k'
+                            && newPiece != 'K' && newPiece != 'k'
+                            && _pendingRawStreak >= _requiredStableFrames + 2
+                            && newScore >= 0.90
+                            && newScore - oldScore >= 0.50;
+                        if (!acceptHighConfidenceCorrection)
+                            stabilized[r, c] = oldPiece;
                         if (oldPiece != newPiece)
                             recoloredOccupied.Add((r, c, newPiece, oldPiece));
                     }
@@ -449,6 +469,42 @@ public sealed class GameStateTracker
         }
 
         return (stabilized, lockedWK, lockedBK, false);
+    }
+
+    private static bool HasImpossibleMaterialGrowth(char[,] previousGrid, char[,] candidateGrid) =>
+        HasImpossibleMaterialGrowthForSide(previousGrid, candidateGrid, isWhite: true)
+        || HasImpossibleMaterialGrowthForSide(previousGrid, candidateGrid, isWhite: false);
+
+    private static bool HasImpossibleMaterialGrowthForSide(char[,] previousGrid, char[,] candidateGrid, bool isWhite)
+    {
+        char pawn = isWhite ? 'P' : 'p';
+        if (CountPiece(candidateGrid, pawn) > CountPiece(previousGrid, pawn))
+            return true;
+
+        int prePromotionRow = isWhite ? 1 : 6;
+        for (int c = 0; c < 8; c++)
+        {
+            if (previousGrid[prePromotionRow, c] == pawn)
+                return false;
+        }
+
+        foreach (char piece in isWhite ? "QRBN" : "qrbn")
+        {
+            if (CountPiece(candidateGrid, piece) > CountPiece(previousGrid, piece))
+                return true;
+        }
+        return false;
+    }
+
+    private static int CountPiece(char[,] grid, char piece)
+    {
+        int count = 0;
+        foreach (char cell in grid)
+        {
+            if (cell == piece)
+                count++;
+        }
+        return count;
     }
 
     private static void EnforceKingConstraint(char[,] grid, double[,,] scores, bool isWhite, Square? lockedKing)

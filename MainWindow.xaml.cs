@@ -113,6 +113,7 @@ namespace ChGhost
         private string _debugInfo = "";
         private bool _lastBoardVisible = true;
         private string _lastIllegalFen = "";
+        private (int White, int Black)? _lastInvalidKingCount;
         private string? _activeFen = null;
         private string? _lastStableFullFen = null;
         private string? _lastRenderedStateKey = null;
@@ -1193,6 +1194,25 @@ namespace ChGhost
             bool currentPlayAsBlack) =>
             !confirmedAutoFlip && pendingFlip.HasValue && pendingFlip.Value != currentPlayAsBlack;
 
+        internal static bool ShouldLogInvalidKingCount(
+            int whiteKings,
+            int blackKings,
+            ref (int White, int Black)? lastInvalidKingCount)
+        {
+            var current = (White: whiteKings, Black: blackKings);
+            if (current == (White: 1, Black: 1))
+            {
+                lastInvalidKingCount = null;
+                return false;
+            }
+
+            if (lastInvalidKingCount == current)
+                return false;
+
+            lastInvalidKingCount = current;
+            return true;
+        }
+
         internal static (bool IsLegal, string? Reason) ValidateTrackingBeforeCommit(
             TrackingUpdate tracking,
             bool playAsBlack)
@@ -1217,6 +1237,7 @@ namespace ChGhost
             _lastMoveIsCastling = false;
             _debugInfo = "";
             _lastIllegalFen = "";
+            _lastInvalidKingCount = null;
             _activeFen = null;
             _lastStableFullFen = null;
             _lastRenderedStateKey = null;
@@ -2207,9 +2228,14 @@ namespace ChGhost
                     return;
                 }
 
+                bool shouldLogInvalidKingCount = ShouldLogInvalidKingCount(
+                    tracking.WhiteKings,
+                    tracking.BlackKings,
+                    ref _lastInvalidKingCount);
                 if (!tracking.IsValid)
                 {
-                    _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
+                    if (shouldLogInvalidKingCount)
+                        _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
                     _debugInfo = "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.";
                     ClearDisplayedHintAndOverlay();
                     await MaybeUnloadIdleEngineAsync();
@@ -2237,9 +2263,14 @@ namespace ChGhost
                     if (recoveryDecision.RecoveryJustCompleted && !tracking.IsWaitingForOpponent && string.IsNullOrEmpty(_lastBestMove))
                     {
                         tracking = _gameStateTracker.Update(recognition, forceCalculate: true, playAsBlackSnap);
+                        shouldLogInvalidKingCount = ShouldLogInvalidKingCount(
+                            tracking.WhiteKings,
+                            tracking.BlackKings,
+                            ref _lastInvalidKingCount);
                         if (!tracking.IsValid)
                         {
-                            _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
+                            if (shouldLogInvalidKingCount)
+                                _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
                             _debugInfo = "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.";
                             ClearDisplayedHintAndOverlay();
                             await MaybeUnloadIdleEngineAsync();
