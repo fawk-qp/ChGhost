@@ -42,6 +42,7 @@ public sealed class SettingsStore
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             _logger.Error($"Unable to load settings from '{_settingsPath}'; defaults will be used.", ex);
+            BackupCorruptSettings();
             AppSettings defaults = AppSettings.CreateDefaults();
             try
             {
@@ -59,11 +60,31 @@ public sealed class SettingsStore
     {
         ArgumentNullException.ThrowIfNull(settings);
         settings.Normalize();
-        string? directory = Path.GetDirectoryName(_settingsPath);
+        WriteAllTextAtomic(_settingsPath, JsonSerializer.Serialize(settings, JsonOptions));
+    }
+
+    /// <summary>Сохраняет копию нечитаемого settings.json перед перезаписью дефолтами.</summary>
+    private void BackupCorruptSettings()
+    {
+        try
+        {
+            if (File.Exists(_settingsPath))
+                File.Copy(_settingsPath, _settingsPath + ".corrupt.bak", overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.Error($"Unable to back up corrupt settings file '{_settingsPath}'.", ex);
+        }
+    }
+
+    /// <summary>Атомарная запись текста: tmp-файл + File.Move(overwrite).</summary>
+    internal static void WriteAllTextAtomic(string path, string contents)
+    {
+        string? directory = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(directory))
             Directory.CreateDirectory(directory);
-        string temporaryPath = _settingsPath + ".tmp";
-        File.WriteAllText(temporaryPath, JsonSerializer.Serialize(settings, JsonOptions));
-        File.Move(temporaryPath, _settingsPath, overwrite: true);
+        string temporaryPath = path + ".tmp";
+        File.WriteAllText(temporaryPath, contents);
+        File.Move(temporaryPath, path, overwrite: true);
     }
 }

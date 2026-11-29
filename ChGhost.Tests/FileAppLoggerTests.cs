@@ -33,6 +33,31 @@ public class FileAppLoggerTests
         Assert.Contains("after-rotation", File.ReadAllText(logPath), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void LockedRotationTargetDoesNotBlockCurrentLogWrites()
+    {
+        using var directory = new TemporaryDirectory();
+        var logger = new FileAppLogger(directory.Path);
+        string logPath = Path.Combine(directory.Path, "logs", "chghost.log");
+        string rotatedPath = logPath + ".1";
+
+        // Два больших сообщения: второй вызов ротирует chghost.log в chghost.log.1.
+        logger.Info(new string('x', 2 * 1024 * 1024));
+        logger.Info("trigger-first-rotation");
+        Assert.True(File.Exists(rotatedPath));
+
+        // Блокируем .1 эксклюзивно, наполняем текущий лог и пишем маркер:
+        // ротация упадёт на Delete(.1), но запись всё равно допишется в chghost.log.
+        using (var locked = new FileStream(rotatedPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            logger.Info(new string('y', 2 * 1024 * 1024));
+            logger.Info("survived-locked-rotation");
+        }
+
+        // Запись продолжает дописываться в chghost.log, несмотря на занятый .1.
+        Assert.Contains("survived-locked-rotation", File.ReadAllText(logPath), StringComparison.Ordinal);
+    }
+
     private sealed class TemporaryDirectory : IDisposable
     {
         public TemporaryDirectory()

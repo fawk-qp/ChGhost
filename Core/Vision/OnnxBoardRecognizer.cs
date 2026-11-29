@@ -24,7 +24,11 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
     // Порог среднего отличия пикселя (0..255) на клетку тайла (tileSize x tileSize).
     // Сетка/антиалиасинг и сжатие дают < 1.0, движение фигуры или подсветка > 5.0.
     private const double DirtyTileMadThreshold = 2.6;
-    private const int PeriodicFullRefreshTicks = 40;
+    // Для ранее неуверенно распознанных клеток (смаз/анимация/артефакт сжатия в Discord)
+    // понижаем порог, чтобы обновлять кэш сразу при прояснении кадра.
+    private const double UncertainTileMadThreshold = 0.8;
+    private const double UncertainTileConfidenceThreshold = 0.85;
+    private const int PeriodicFullRefreshTicks = 24;
 
     private static readonly char[] ClassToFen =
     {
@@ -69,6 +73,16 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
 
     /// <summary>Диагностика: последний кадр был пропущен побайтовым сравнением исходных пикселей без ресайза и инференса.</summary>
     internal bool LastFrameFastPathed { get; private set; }
+
+    /// <summary>Диагностика (для тестов): индексы тайлов (sr * 8 + sc), помеченных как изменившиеся на последнем проходе.</summary>
+    internal int[] GetLastDirtyTileIndices()
+    {
+        lock (_inferLock)
+        {
+            int count = Math.Clamp(LastDirtySquareCount, 0, _dirtyTiles.Length);
+            return _dirtyTiles.AsSpan(0, count).ToArray();
+        }
+    }
 
     public OnnxBoardRecognizer(string modelPath, IAppLogger? logger = null)
     {
@@ -395,10 +409,18 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
                     throw;
                 }
 
-                // Сохраняем текущий буфер пикселей как эталон для следующего кадра
-                if (_prevPixelBuffer.Length != _pixelBuffer.Length)
-                    _prevPixelBuffer = new byte[_pixelBuffer.Length];
-                Buffer.BlockCopy(_pixelBuffer, 0, _prevPixelBuffer, 0, _pixelBuffer.Length);
+                // Сохраняем эталон пикселей только для пересчитанных тайлов (при forceFull — для всей доски),
+                // чтобы постепенное проявление/затухание на остальных клетках не терялось относительно их кэша.
+                if (_prevPixelBuffer.Length != _pixelBuffer.Length || forceFull || _prevStride != stride)
+                {
+                    if (_prevPixelBuffer.Length != _pixelBuffer.Length)
+                        _prevPixelBuffer = new byte[_pixelBuffer.Length];
+                    Buffer.BlockCopy(_pixelBuffer, 0, _prevPixelBuffer, 0, _pixelBuffer.Length);
+                }
+                else
+                {
+                    CopyDirtyTilesToPrevBuffer(stride, dirtyCount);
+                }
                 _prevStride = stride;
                 _hasCache = true;
                 _ticksSinceFullRefresh = forceFull ? 0 : _ticksSinceFullRefresh + 1;
@@ -516,6 +538,7 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
         Bitmap resized = _resizedBitmap!;
         using (Graphics g = Graphics.FromImage(resized))
         {
+            g.CompositingMode = CompositingMode.SourceCopy;
             g.InterpolationMode = InterpolationMode.HighQualityBilinear;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.DrawImage(
@@ -607,6 +630,7 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
         // Проверяем каждый 2-й пиксель по X и Y (1024 точки на клетку) — < 0.4 мс на всю доску
         int sampledChannels = (_tileSize / 2) * (_tileSize / 2) * 3;
         long thresholdSum = (long)(DirtyTileMadThreshold * sampledChannels);
+        long uncertainThresholdSum = (long)(UncertainTileMadThreshold * sampledChannels);
 
         for (int sr = 0; sr < 8; sr++)
         {
@@ -628,12 +652,46 @@ public sealed class OnnxBoardRecognizer : IBoardRecognizer, IDisposable
                     }
                 }
 
-                if (diffSum >= thresholdSum)
+                long tileThreshold = GetCachedTileMaxConfidence(sr, sc) < UncertainTileConfidenceThreshold
+                    ? uncertainThresholdSum
+                    : thresholdSum;
+
+                if (diffSum >= tileThreshold)
                     _dirtyTiles[count++] = (sr << 3) | sc;
             }
         }
 
         return count;
+    }
+
+    private double GetCachedTileMaxConfidence(int sr, int sc)
+    {
+        double best = _cachedScreenProbs[sr, sc, 0];
+        for (int k = 1; k < NumClasses; k++)
+        {
+            double p = _cachedScreenProbs[sr, sc, k];
+            if (p > best)
+                best = p;
+        }
+        return best;
+    }
+
+    private void CopyDirtyTilesToPrevBuffer(int stride, int dirtyCount)
+    {
+        int tileRowBytes = _tileSize * 3;
+        for (int i = 0; i < dirtyCount; i++)
+        {
+            int tileIdx = _dirtyTiles[i];
+            int sr = tileIdx >> 3;
+            int sc = tileIdx & 7;
+            int yBase = sr * _tileSize;
+            int xByteOffset = sc * tileRowBytes;
+            for (int ty = 0; ty < _tileSize; ty++)
+            {
+                int offset = (yBase + ty) * stride + xByteOffset;
+                Buffer.BlockCopy(_pixelBuffer, offset, _prevPixelBuffer, offset, tileRowBytes);
+            }
+        }
     }
 
     private void PackDirtyTilesToTensor(int stride, int dirtyCount)

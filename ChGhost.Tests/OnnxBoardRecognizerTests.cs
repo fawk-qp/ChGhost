@@ -365,6 +365,63 @@ public class OnnxBoardRecognizerTests
         Assert.False(recognizer.LastFrameFastPathed);
     }
 
+    [Fact]
+    public void Recognize_SubThresholdChangeOnCleanTilePreservesBaselineUntilCumulativeChangeExceedsThreshold()
+    {
+        string? modelPath = FindTinyModel();
+        if (modelPath is null)
+            return;
+
+        using var recognizer = new OnnxBoardRecognizer(modelPath);
+        using Bitmap board = CreateCheckerboardBitmap(512);
+        BoardRecognitionResult frame0 = recognizer.Recognize(board, playAsBlack: false);
+
+        double conf10 = Enumerable.Range(0, 13).Max(k => frame0.ClassScores[1, 0, k]);
+        double conf00 = Enumerable.Range(0, 13).Max(k => frame0.ClassScores[0, 0, k]);
+
+        // Frame 1:
+        // - tile (7,7) changes strongly (>= 2.6 MAD) -> triggers dirty update;
+        // - dark tile (1,0) changes by 2.0 MAD (60 -> 62, below DirtyTileMadThreshold 2.6);
+        // - light tile (0,0) changes by 0.5 MAD (half-tile -1, below UncertainTileMadThreshold 0.8).
+        using (Graphics g = Graphics.FromImage(board))
+        {
+            using var tile77Brush = new SolidBrush(System.Drawing.Color.FromArgb(255, 0, 0, 255));
+            g.FillRectangle(tile77Brush, 7 * 64 + 4, 7 * 64 + 4, 32, 32);
+
+            using var subtleDark = new SolidBrush(System.Drawing.Color.FromArgb(62, 62, 62));
+            g.FillRectangle(subtleDark, 0, 64, 64, 64);
+
+            using var subtleLight = new SolidBrush(System.Drawing.Color.FromArgb(234, 234, 234));
+            g.FillRectangle(subtleLight, 0, 0, 64, 32);
+        }
+        recognizer.Recognize(board, playAsBlack: false);
+        int[] frame1Dirty = recognizer.GetLastDirtyTileIndices();
+        Assert.Contains(63, frame1Dirty);
+        Assert.True(
+            !frame1Dirty.Contains(0),
+            $"Expected tile (0,0) to stay clean on 0.5 MAD (conf00={conf00:F3}), dirty=[{string.Join(',', frame1Dirty)}]");
+        Assert.True(
+            !frame1Dirty.Contains(8),
+            $"Expected confident tile (1,0) to stay clean on 2.0 MAD (conf10={conf10:F3}), dirty=[{string.Join(',', frame1Dirty)}]");
+
+        // Frame 2: cumulative shifts push both clean tiles past threshold without touching (7,7):
+        // - tile (1,0): 62 -> 64 (cumulative 4.0 MAD >= 2.6);
+        // - tile (0,0): half-tile 234 -> 233 (cumulative 1.0 MAD >= 0.8 uncertain threshold, or wait 231 if >= 0.85).
+        using (Graphics g = Graphics.FromImage(board))
+        {
+            using var subtleDark2 = new SolidBrush(System.Drawing.Color.FromArgb(64, 64, 64));
+            g.FillRectangle(subtleDark2, 0, 64, 64, 64);
+
+            using var subtleLight2 = new SolidBrush(System.Drawing.Color.FromArgb(229, 229, 229));
+            g.FillRectangle(subtleLight2, 0, 0, 64, 64);
+        }
+        recognizer.Recognize(board, playAsBlack: false);
+        int[] frame2Dirty = recognizer.GetLastDirtyTileIndices();
+        Assert.Contains(8, frame2Dirty);
+        Assert.Contains(0, frame2Dirty);
+        Assert.DoesNotContain(63, frame2Dirty);
+    }
+
     private static string? FindTinyModel()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);

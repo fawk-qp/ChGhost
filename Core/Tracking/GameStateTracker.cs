@@ -5,45 +5,138 @@ namespace ChGhost.Core.Tracking;
 
 public sealed class GameStateTracker
 {
+    public const int DefaultRequiredStableFrames = 3;
+    public const int RapidRequiredStableFrames = 2;
+    public static readonly TimeSpan DefaultMinTransitionDwell = TimeSpan.FromMilliseconds(220);
+    internal const double UncertainTransitionMinConfidence = 0.55;
+    internal const double UncertainTransitionMeanConfidence = 0.80;
+
     private static readonly char[] PieceTypes =
         { 'P', 'N', 'B', 'R', 'Q', 'K', 'p', 'n', 'b', 'r', 'q', 'k' };
 
+    private readonly TimeProvider _timeProvider;
+    private int _requiredStableFrames;
+    private readonly TimeSpan _minTransitionDwell;
+
     private char[,]? _confirmedGrid;
-    private string _lastRawFen = "";
+    private string _pendingRawFen = "";
+    private int _pendingRawStreak;
+    private DateTimeOffset _pendingFirstSeenUtc;
     private string _lastStableFen = "";
+    private string _lastConfirmedRawFen = "";
     private bool _isWaitingForOpponent;
     private readonly ChessHistoryTracker _history = new();
+
+    public GameStateTracker(
+        TimeProvider? timeProvider = null,
+        int requiredStableFrames = DefaultRequiredStableFrames,
+        TimeSpan? minTransitionDwell = null)
+    {
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _requiredStableFrames = Math.Max(1, requiredStableFrames);
+        _minTransitionDwell = minTransitionDwell.HasValue && minTransitionDwell.Value > TimeSpan.Zero
+            ? minTransitionDwell.Value
+            : TimeSpan.Zero;
+    }
+
+    public int RequiredStableFrames => _requiredStableFrames;
+
+    public static int GetRequiredStableFrames(bool isBlitzMode) =>
+        isBlitzMode ? DefaultRequiredStableFrames : RapidRequiredStableFrames;
+
+    public void SetRequiredStableFrames(int requiredStableFrames)
+    {
+        _requiredStableFrames = Math.Max(1, requiredStableFrames);
+    }
 
     public void Reset()
     {
         _confirmedGrid = null;
-        _lastRawFen = "";
+        _pendingRawFen = "";
+        _pendingRawStreak = 0;
+        _pendingFirstSeenUtc = default;
         _lastStableFen = "";
+        _lastConfirmedRawFen = "";
         _isWaitingForOpponent = false;
         _history.Reset();
     }
 
+    public void ResetPendingTransition()
+    {
+        _pendingRawFen = "";
+        _pendingRawStreak = 0;
+        _pendingFirstSeenUtc = default;
+    }
+
     internal void PrimeDebouncedFen(string rawFen)
     {
-        _lastRawFen = rawFen;
+        _pendingRawFen = rawFen;
+        _pendingRawStreak = _requiredStableFrames + 1;
+        _pendingFirstSeenUtc = _timeProvider.GetUtcNow() - _minTransitionDwell;
     }
+
+    private static TrackingUpdate CreateDebouncedUpdate(char[,] rawGrid) => new()
+    {
+        Grid = (char[,])rawGrid.Clone(),
+        StableFen = "",
+        CastlingRights = "-",
+        IsDebounced = true
+    };
 
     public TrackingUpdate Update(BoardRecognitionResult recognition, bool forceCalculate, bool playAsBlack)
     {
-        if (!forceCalculate && recognition.RawFen != _lastRawFen)
+        ArgumentNullException.ThrowIfNull(recognition);
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+
+        if (!forceCalculate)
         {
-            _lastRawFen = recognition.RawFen;
-            return new TrackingUpdate
+            if (!string.Equals(recognition.RawFen, _pendingRawFen, StringComparison.Ordinal))
             {
-                Grid = (char[,])recognition.RawGrid.Clone(),
-                StableFen = "",
-                CastlingRights = "-",
-                IsDebounced = true
-            };
+                _pendingRawFen = recognition.RawFen;
+                _pendingRawStreak = 1;
+                _pendingFirstSeenUtc = now;
+                return CreateDebouncedUpdate(recognition.RawGrid);
+            }
+
+            if (_pendingRawStreak < int.MaxValue)
+                _pendingRawStreak++;
+
+            int requiredFrames = _requiredStableFrames;
+            bool changingFromConfirmed = _confirmedGrid != null
+                && !string.Equals(recognition.RawFen, _lastConfirmedRawFen, StringComparison.Ordinal);
+
+            if (changingFromConfirmed
+                && (recognition.MinConfidence < UncertainTransitionMinConfidence
+                    || recognition.MeanConfidence < UncertainTransitionMeanConfidence))
+            {
+                requiredFrames = _requiredStableFrames + 1;
+            }
+
+            if (_pendingRawStreak < requiredFrames)
+                return CreateDebouncedUpdate(recognition.RawGrid);
+
+            if (_minTransitionDwell > TimeSpan.Zero && now - _pendingFirstSeenUtc < _minTransitionDwell)
+                return CreateDebouncedUpdate(recognition.RawGrid);
+        }
+        else
+        {
+            _pendingRawFen = recognition.RawFen;
+            _pendingRawStreak = _requiredStableFrames + 1;
+            _pendingFirstSeenUtc = now - _minTransitionDwell;
         }
 
-        _lastRawFen = recognition.RawFen;
-        var tracked = StabilizeGridWithTracking(recognition.RawGrid);
+        bool isStartingPosition = ChessHistoryTracker.IsStartingPosition(recognition.RawGrid);
+        bool suppressPureArrivals = !forceCalculate
+            && !isStartingPosition
+            && _pendingRawStreak < _requiredStableFrames + 2;
+        bool suppressIncompleteDepartures = !forceCalculate && !isStartingPosition;
+        var tracked = StabilizeGridWithTracking(
+            recognition.RawGrid,
+            suppressPureArrivals: suppressPureArrivals,
+            suppressIncompleteDepartures: suppressIncompleteDepartures);
+        if (tracked.IsIncompleteDeparture)
+            return CreateDebouncedUpdate(recognition.RawGrid);
+
         char[,] stableGrid = tracked.Grid;
 
         for (int c = 0; c < 8; c++)
@@ -89,27 +182,28 @@ public sealed class GameStateTracker
             };
         }
 
-        ChessHistorySnapshot history = _history.Update(stableGrid);
-
         if (!forceCalculate && stableFen == _lastStableFen)
         {
+            ChessHistorySnapshot unchangedHistory = _history.Update(stableGrid);
             return new TrackingUpdate
             {
                 Grid = stableGrid,
                 StableFen = stableFen,
-                CastlingRights = history.CastlingFen,
-                EnPassantTarget = history.EnPassantTarget,
-                HalfmoveClock = history.HalfmoveClock,
-                FullmoveNumber = history.FullmoveNumber,
+                CastlingRights = unchangedHistory.CastlingFen,
+                EnPassantTarget = unchangedHistory.EnPassantTarget,
+                HalfmoveClock = unchangedHistory.HalfmoveClock,
+                FullmoveNumber = unchangedHistory.FullmoveNumber,
                 IsUnchanged = true,
                 IsWaitingForOpponent = _isWaitingForOpponent,
+                WhiteToMove = unchangedHistory.WhiteToMove,
                 WhiteKings = whiteKings,
                 BlackKings = blackKings,
-                Confidence = history.Confidence
+                Confidence = unchangedHistory.Confidence
             };
         }
 
-        bool isMyTurn = true;
+        bool waitingForOpponent = false;
+        bool shouldCalculateMove = true;
         if (!forceCalculate && _confirmedGrid != null)
         {
             bool opponentMoved = false;
@@ -133,30 +227,53 @@ public sealed class GameStateTracker
 
             if (iMoved && !opponentMoved)
             {
-                _lastStableFen = stableFen;
-                _confirmedGrid = stableGrid;
-                _isWaitingForOpponent = true;
+                waitingForOpponent = true;
+                shouldCalculateMove = false;
+            }
+            else if (iMoved && opponentMoved)
+            {
+                // Два полухода за один интервал: сохраняем прежнюю очередь
+                // ("мой ход -> ответ соперника" запускает расчёт; "соперник -> мой премув" ждёт соперника).
+                waitingForOpponent = _isWaitingForOpponent;
+                shouldCalculateMove = !_isWaitingForOpponent;
+            }
+            else
+            {
+                shouldCalculateMove = opponentMoved || (!iMoved && !opponentMoved);
+            }
+        }
+
+        if (!forceCalculate)
+        {
+            bool whiteToMoveAfterTransition = waitingForOpponent ? playAsBlack : !playAsBlack;
+            var (isLegal, illegalReason) = FenLegalityValidator.Validate(stableGrid, whiteToMoveAfterTransition);
+            if (!isLegal)
+            {
                 return new TrackingUpdate
                 {
                     Grid = stableGrid,
                     StableFen = stableFen,
-                    CastlingRights = history.CastlingFen,
-                    EnPassantTarget = history.EnPassantTarget,
-                    HalfmoveClock = history.HalfmoveClock,
-                    FullmoveNumber = history.FullmoveNumber,
-                    IsWaitingForOpponent = true,
+                    CastlingRights = castlingRights,
+                    IsValid = true,
+                    IsIllegalPosition = true,
+                    IllegalReason = illegalReason,
                     WhiteKings = whiteKings,
-                    BlackKings = blackKings,
-                    Confidence = history.Confidence
+                    BlackKings = blackKings
                 };
             }
-
-            isMyTurn = opponentMoved || (!iMoved && !opponentMoved);
         }
 
+        ChessHistorySnapshot history = _history.Update(stableGrid);
+        if (history.WhiteToMove.HasValue)
+        {
+            waitingForOpponent = playAsBlack == history.WhiteToMove.Value;
+            shouldCalculateMove = !waitingForOpponent;
+        }
+
+        _lastConfirmedRawFen = recognition.RawFen;
         _lastStableFen = stableFen;
         _confirmedGrid = stableGrid;
-        _isWaitingForOpponent = !isMyTurn;
+        _isWaitingForOpponent = waitingForOpponent;
         return new TrackingUpdate
         {
             Grid = stableGrid,
@@ -165,7 +282,9 @@ public sealed class GameStateTracker
             EnPassantTarget = history.EnPassantTarget,
             HalfmoveClock = history.HalfmoveClock,
             FullmoveNumber = history.FullmoveNumber,
-            ShouldCalculateMove = isMyTurn,
+            IsWaitingForOpponent = waitingForOpponent,
+            ShouldCalculateMove = shouldCalculateMove,
+            WhiteToMove = history.WhiteToMove,
             WhiteKings = whiteKings,
             BlackKings = blackKings,
             Confidence = history.Confidence
@@ -209,10 +328,14 @@ public sealed class GameStateTracker
         return rights.Length > 0 ? rights.ToString() : "-";
     }
 
-    private (char[,] Grid, Square? LockedWhiteKing, Square? LockedBlackKing) StabilizeGridWithTracking(char[,] rawGrid)
+    private (char[,] Grid, Square? LockedWhiteKing, Square? LockedBlackKing, bool IsIncompleteDeparture)
+        StabilizeGridWithTracking(
+            char[,] rawGrid,
+            bool suppressPureArrivals,
+            bool suppressIncompleteDepartures)
     {
         if (_confirmedGrid == null)
-            return ((char[,])rawGrid.Clone(), null, null);
+            return ((char[,])rawGrid.Clone(), null, null, false);
 
         char[,] stabilized = (char[,])rawGrid.Clone();
         Square? lockedWK = null;
@@ -276,11 +399,14 @@ public sealed class GameStateTracker
         {
             foreach (var item in arrived)
             {
-                if (item.PreviousPiece != '1')
+                if (suppressPureArrivals || item.PreviousPiece != '1')
                     stabilized[item.Row, item.Col] = item.PreviousPiece;
             }
-            return (stabilized, lockedWK, lockedBK);
+            return (stabilized, lockedWK, lockedBK, false);
         }
+
+        if (suppressIncompleteDepartures && departed.Count > 0 && arrived.Count == 0)
+            return (stabilized, lockedWK, lockedBK, true);
 
         if (departed.Count == 1 && arrived.Count == 1)
         {
@@ -322,13 +448,12 @@ public sealed class GameStateTracker
             }
         }
 
-        return (stabilized, lockedWK, lockedBK);
+        return (stabilized, lockedWK, lockedBK, false);
     }
 
     private static void EnforceKingConstraint(char[,] grid, double[,,] scores, bool isWhite, Square? lockedKing)
     {
         char kingChar = isWhite ? 'K' : 'k';
-        char otherKingChar = isWhite ? 'k' : 'K';
         int offset = isWhite ? 1 : 7;
 
         if (lockedKing.HasValue)
@@ -350,7 +475,6 @@ public sealed class GameStateTracker
 
         var kings = new List<(int Row, int Col, double Score, double Margin)>();
         var sameColor = new List<(int Row, int Col, double KingScore)>();
-        var anyNonOtherKing = new List<(int Row, int Col, double KingScore)>();
 
         for (int r = 0; r < 8; r++)
         {
@@ -358,12 +482,9 @@ public sealed class GameStateTracker
             {
                 char piece = grid[r, c];
                 if (piece == '1') continue;
-
-                double kingScore = scores[r, c, offset + 5];
-                if (piece != otherKingChar)
-                    anyNonOtherKing.Add((r, c, kingScore));
                 if (char.IsUpper(piece) != isWhite) continue;
 
+                double kingScore = scores[r, c, offset + 5];
                 sameColor.Add((r, c, kingScore));
                 if (piece == kingChar)
                 {
@@ -383,14 +504,7 @@ public sealed class GameStateTracker
             if (sameColor.Count > 0)
             {
                 var bestSame = sameColor.OrderByDescending(x => x.KingScore).First();
-                var bestAny = anyNonOtherKing.OrderByDescending(x => x.KingScore).First();
-                var chosen = bestAny.KingScore > bestSame.KingScore + 0.15 ? bestAny : bestSame;
-                grid[chosen.Row, chosen.Col] = kingChar;
-            }
-            else if (anyNonOtherKing.Count > 0)
-            {
-                var bestAny = anyNonOtherKing.OrderByDescending(x => x.KingScore).First();
-                grid[bestAny.Row, bestAny.Col] = kingChar;
+                grid[bestSame.Row, bestSame.Col] = kingChar;
             }
         }
         else if (kings.Count > 1)

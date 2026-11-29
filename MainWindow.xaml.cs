@@ -47,7 +47,10 @@ namespace ChGhost
         private readonly IBoardDetector _boardDetector = new ManualBoardDetector();
         private readonly AutoBoardDetector _autoBoardDetector;
         private readonly WindowBoardTracker _windowTracker = new();
-        private readonly GameStateTracker _gameStateTracker = new();
+        private readonly GameStateTracker _gameStateTracker = new(
+            TimeProvider.System,
+            GameStateTracker.DefaultRequiredStableFrames,
+            GameStateTracker.DefaultMinTransitionDwell);
         private readonly ScanStabilityGuard _stabilityGuard = new();
 
         private readonly (char fen, string name)[] _manualFixOrder =
@@ -59,16 +62,24 @@ namespace ChGhost
         };
         private int _fixIndex = 0;
 
-        private Point _topLeft
+        private Point? _topLeft
         {
-            get => _boardDetector.TopLeft ?? Point.Empty;
-            set => _boardDetector.SetTopLeft(value.X, value.Y);
+            get => _boardDetector.TopLeft;
+            set
+            {
+                if (value.HasValue)
+                    _boardDetector.SetTopLeft(value.Value.X, value.Value.Y);
+            }
         }
 
-        private Point _bottomRight
+        private Point? _bottomRight
         {
-            get => _boardDetector.BottomRight ?? Point.Empty;
-            set => _boardDetector.SetBottomRight(value.X, value.Y);
+            get => _boardDetector.BottomRight;
+            set
+            {
+                if (value.HasValue)
+                    _boardDetector.SetBottomRight(value.Value.X, value.Value.Y);
+            }
         }
 
         private bool _isRunning = false;
@@ -94,6 +105,8 @@ namespace ChGhost
         private bool _occlusionBackoffActive;
 
         private readonly DispatcherTimer _scanTimer = new();
+        private readonly DispatcherTimer _profileSaveDebounceTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
+        private readonly ProfileSaveDebounce _profileSaveDebounce = new();
         private string _lastBestMove = "";
         private string _lastMoveRussianText = "";
         private bool _lastMoveIsCastling = false;
@@ -130,6 +143,12 @@ namespace ChGhost
 
             ApplySpeedPreset();
             _scanTimer.Tick += (_, _) => _ = RunScanAndSuggestAsync();
+            _profileSaveDebounceTimer.Tick += (_, _) =>
+            {
+                _profileSaveDebounceTimer.Stop();
+                if (_profileSaveDebounce.TryTakePending())
+                    SaveConfig();
+            };
             Loaded += (_, _) =>
             {
                 ApplyOverlayMonitorForBoard();
@@ -205,7 +224,7 @@ namespace ChGhost
                 errorReason = null;
                 return true;
             }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or InvalidOperationException or OnnxRuntimeException)
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or InvalidOperationException or OnnxRuntimeException or DllNotFoundException or BadImageFormatException or TypeInitializationException)
             {
                 _logger.Warn($"ONNX recognizer could not be initialized: {ex.Message}. Falling back to TemplateRecognizer.");
                 errorReason = ex.Message;
@@ -330,6 +349,8 @@ namespace ChGhost
             _scanTimer.Interval = _isBlitzTurboMode
                 ? TimeSpan.FromMilliseconds(_settings.ScanIntervalBlitzMs)
                 : TimeSpan.FromMilliseconds(_settings.ScanIntervalRapidMs);
+            _gameStateTracker.SetRequiredStableFrames(
+                GameStateTracker.GetRequiredStableFrames(_isBlitzTurboMode));
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -504,7 +525,7 @@ namespace ChGhost
                         _stabilityGuard.Reset();
                         DrawCalibrationGrid();
                         InvalidateOnnxCache();
-                        _logger.Info($"[П{_activeProfile}] Угол A8 задан ({_topLeft.X}, {_topLeft.Y})");
+                        _logger.Info($"[П{_activeProfile}] Угол A8 задан ({_topLeft!.Value.X}, {_topLeft.Value.Y})");
                         UpdateUI("Верхний угол задан. Наведите на нижний угол и нажмите Alt+2.");
                         InvalidateScanState(requestRescan: _isRunning);
                         break;
@@ -613,9 +634,11 @@ namespace ChGhost
                         break;
 
                     case 10:
-                        InvalidateScanState(requestRescan: _isScanning, forceCalculate: _isScanning);
-                        ResetBoardTracking();
-                        RedrawOverlay();
+                        PrepareExplicitFullRescan(
+                            () => InvalidateScanState(requestRescan: _isScanning, forceCalculate: _isScanning),
+                            InvalidateOnnxCache,
+                            ResetBoardTracking,
+                            () => RedrawOverlay());
                         _ = RunScanAndSuggestAsync(forceCalculate: true);
                         break;
 
@@ -674,6 +697,10 @@ namespace ChGhost
 
         private void SwitchProfile()
         {
+            // Флашим отложенное сохранение ДО смены _activeProfile: иначе
+            // отложенный тик дебаунса записал бы данные старого профиля
+            // в файл нового (board_auto_v13_p{N+1}.json).
+            FlushPendingProfileSave();
             InvalidateScanState(requestRescan: _isRunning, forceCalculate: true);
             _activeProfile = (_activeProfile % PROFILE_COUNT) + 1;
             _boardDetector.Reset();
@@ -708,8 +735,8 @@ namespace ChGhost
         private bool HasValidBoardBounds()
         {
             BoardRect? bounds = _boardDetector.Detect();
-            return _topLeft != Point.Empty
-                && _bottomRight != Point.Empty
+            return _topLeft.HasValue
+                && _bottomRight.HasValue
                 && bounds.HasValue
                 && bounds.Value.IsValid;
         }
@@ -807,6 +834,7 @@ namespace ChGhost
                 SaveConfig();
 
                 InvalidateScanState(requestRescan: _isScanning, forceCalculate: _isScanning);
+                InvalidateOnnxCache();
                 ResetBoardTracking();
                 DrawCalibrationGrid();
                 _logger.Info($"[AUTODETECT] Board found: {rect.Left},{rect.Top} -> {rect.Right},{rect.Bottom} ({rect.Width}x{rect.Height}) | corners={diag.MatchedCorners}/49 | parity={diag.ParitySquares}/64 | ms={diag.ElapsedMs:F1}");
@@ -919,6 +947,7 @@ namespace ChGhost
                         || _shutdownStarted)
                         return;
 
+                    InvalidateOnnxCache();
                     ResetBoardTracking();
                     ClearGraphics();
                     if (!_isRunning)
@@ -1065,8 +1094,17 @@ namespace ChGhost
             char targetFen = _manualFixOrder[_fixIndex].fen;
             string savedName = _manualFixOrder[_fixIndex].name;
 
-            using Bitmap boardBmp = CaptureBoardSnapshot();
-            calibratable.CalibratePiece(boardBmp, new Square(row, col), ToPieceClass(targetFen));
+            try
+            {
+                using Bitmap boardBmp = CaptureBoardSnapshot();
+                calibratable.CalibratePiece(boardBmp, new Square(row, col), ToPieceClass(targetFen));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.ExternalException)
+            {
+                _logger.Error("Manual piece calibration capture failed.", ex);
+                UpdateUI("Не удалось захватить клетку для калибровки.");
+                return;
+            }
             SaveConfig();
 
             _fixIndex = (_fixIndex + 1) % _manualFixOrder.Length;
@@ -1100,6 +1138,74 @@ namespace ChGhost
             'k' => PieceClass.BlackKing,
             _ => PieceClass.Empty
         };
+
+        private void ClearDisplayedHintState()
+        {
+            ClearHintFields(
+                _advisorMoves,
+                ref _lastBestMove,
+                ref _lastMoveRussianText,
+                ref _lastMoveIsCastling,
+                ref _activeFen);
+        }
+
+        private void ClearDisplayedHintAndOverlay()
+        {
+            ClearDisplayedHintState();
+            ClearGraphics();
+        }
+
+        internal static void ClearHintFields(
+            List<string> advisorMoves,
+            ref string lastBestMove,
+            ref string lastMoveRussianText,
+            ref bool lastMoveIsCastling,
+            ref string? activeFen)
+        {
+            ArgumentNullException.ThrowIfNull(advisorMoves);
+            advisorMoves.Clear();
+            lastBestMove = "";
+            lastMoveRussianText = "";
+            lastMoveIsCastling = false;
+            activeFen = null;
+        }
+
+        internal static void PrepareExplicitFullRescan(
+            Action invalidateScanState,
+            Action invalidateOnnxCache,
+            Action resetBoardTracking,
+            Action resetOverlay)
+        {
+            ArgumentNullException.ThrowIfNull(invalidateScanState);
+            ArgumentNullException.ThrowIfNull(invalidateOnnxCache);
+            ArgumentNullException.ThrowIfNull(resetBoardTracking);
+            ArgumentNullException.ThrowIfNull(resetOverlay);
+
+            invalidateScanState();
+            invalidateOnnxCache();
+            resetBoardTracking();
+            resetOverlay();
+        }
+
+        internal static bool ShouldDeferScanForPendingOppositeFlip(
+            bool confirmedAutoFlip,
+            bool? pendingFlip,
+            bool currentPlayAsBlack) =>
+            !confirmedAutoFlip && pendingFlip.HasValue && pendingFlip.Value != currentPlayAsBlack;
+
+        internal static (bool IsLegal, string? Reason) ValidateTrackingBeforeCommit(
+            TrackingUpdate tracking,
+            bool playAsBlack)
+        {
+            ArgumentNullException.ThrowIfNull(tracking);
+            if (!tracking.IsValid)
+                return (false, "Не удалось распознать оба короля.");
+            if (tracking.IsIllegalPosition)
+                return (false, tracking.IllegalReason);
+
+            bool whiteToMove = tracking.WhiteToMove ?? (tracking.IsWaitingForOpponent ? playAsBlack : !playAsBlack);
+            return FenLegalityValidator.Validate(tracking.Grid, whiteToMove);
+        }
 
         private void ResetBoardTracking()
         {
@@ -1269,6 +1375,66 @@ namespace ChGhost
             }
         }
 
+        internal enum RecognizerToggleDecision
+        {
+            SwitchToOnnx,
+            KeepOnnxProtected,
+            FallbackToTemplate,
+            KeepTemplateOnnxUnavailable
+        }
+
+        internal static RecognizerToggleDecision DecideRecognizerToggle(
+            bool isUsingOnnx,
+            bool isOnnxReady,
+            bool modelFileAvailable,
+            Func<bool> tryEnsureOnnx)
+        {
+            ArgumentNullException.ThrowIfNull(tryEnsureOnnx);
+
+            if (!isUsingOnnx)
+            {
+                return tryEnsureOnnx()
+                    ? RecognizerToggleDecision.SwitchToOnnx
+                    : RecognizerToggleDecision.KeepTemplateOnnxUnavailable;
+            }
+
+            // Защита рабочего ONNX-режима от случайного сброса в Template по Alt+M.
+            if (isOnnxReady && modelFileAvailable)
+                return RecognizerToggleDecision.KeepOnnxProtected;
+
+            return RecognizerToggleDecision.FallbackToTemplate;
+        }
+
+        private bool IsOnnxModelFileAvailable()
+        {
+            if (_onnxRecognizer is not { IsReady: true } onnx)
+                return false;
+
+            if (File.Exists(onnx.ModelPath))
+                return true;
+
+            var (resolvedPath, _, _) = ResolveOnnxModelPath(_settings.OnnxModelPath, AppDomain.CurrentDomain.BaseDirectory);
+            return File.Exists(resolvedPath);
+        }
+
+        internal static bool TryApplyRecognizerToggleSettings(
+            RecognizerToggleDecision decision,
+            AppSettings settings,
+            Action persistSettings)
+        {
+            ArgumentNullException.ThrowIfNull(settings);
+            ArgumentNullException.ThrowIfNull(persistSettings);
+
+            if (decision == RecognizerToggleDecision.SwitchToOnnx)
+            {
+                settings.UseOnnxRecognizer = true;
+                persistSettings();
+                return true;
+            }
+
+            return false;
+        }
+
         private void ToggleRecognizerMode()
         {
             if (_shutdownStarted || _isCalibrating || _isAutoDetecting)
@@ -1277,57 +1443,67 @@ namespace ChGhost
                 return;
             }
 
-            if (!IsUsingOnnxRecognizer)
+            string? errorReason = null;
+            RecognizerToggleDecision decision = DecideRecognizerToggle(
+                IsUsingOnnxRecognizer,
+                _onnxRecognizer?.IsReady ?? false,
+                IsOnnxModelFileAvailable(),
+                () => TryEnsureOnnxRecognizer(out errorReason));
+
+            switch (decision)
             {
-                if (!TryEnsureOnnxRecognizer(out string? errorReason))
-                {
+                case RecognizerToggleDecision.KeepTemplateOnnxUnavailable:
                     _logger.Warn($"Switch to ONNX via Alt+M kept Template mode: {errorReason}");
                     UpdateUI($"ONNX недоступен ({errorReason ?? "проверьте модель"}). Остаётся режим Шаблоны.");
                     return;
-                }
 
-                _useOnnxActive = true;
-                _settings.UseOnnxRecognizer = true;
-                PersistRecognizerSetting();
+                case RecognizerToggleDecision.KeepOnnxProtected:
+                    _logger.Info($"Alt+M ignored: ONNX mode stays active (model={_onnxRecognizer!.ModelPath}).");
+                    UpdateUI("Режим: ONNX активен (защищён от случайного Alt+M)");
+                    return;
 
-                InvalidateScanState(requestRescan: _isRunning, forceCalculate: _isRunning);
-                CancelHumanDelay();
-                ResetBoardTracking();
-                ClearGraphics();
-                InvalidateOnnxCache();
-                _logger.Info($"Recognizer switched via Alt+M: ONNX (model={_onnxRecognizer!.ModelPath}, tile={_onnxRecognizer.TileSize}x{_onnxRecognizer.TileSize}).");
-                RedrawOverlay();
-                UpdateUI("Режим: ONNX · готов");
-                if (_isRunning && HasValidBoardBounds())
-                    _ = RunScanAndSuggestAsync(forceCalculate: true);
-                return;
+                case RecognizerToggleDecision.SwitchToOnnx:
+                    _useOnnxActive = true;
+                    TryApplyRecognizerToggleSettings(decision, _settings, PersistRecognizerSetting);
+
+                    InvalidateScanState(requestRescan: _isRunning, forceCalculate: _isRunning);
+                    CancelHumanDelay();
+                    ResetBoardTracking();
+                    ClearGraphics();
+                    InvalidateOnnxCache();
+                    _logger.Info($"Recognizer switched via Alt+M: ONNX (model={_onnxRecognizer!.ModelPath}, tile={_onnxRecognizer.TileSize}x{_onnxRecognizer.TileSize}).");
+                    RedrawOverlay();
+                    UpdateUI("Режим: ONNX · готов");
+                    if (_isRunning && HasValidBoardBounds())
+                        _ = RunScanAndSuggestAsync(forceCalculate: true);
+                    return;
+
+                case RecognizerToggleDecision.FallbackToTemplate:
+                    _useOnnxActive = false;
+
+                    CancelHumanDelay();
+                    ResetBoardTracking();
+                    ClearGraphics();
+
+                    if (!_templateRecognizer.IsReady)
+                    {
+                        _isRunning = false;
+                        _scanTimer.Stop();
+                        InvalidateScanState(requestRescan: false, forceCalculate: false);
+                        _logger.Warn("ONNX recognizer unavailable; switched via Alt+M to Template (waiting for Alt+3 calibration).");
+                        RedrawOverlay();
+                        UpdateUI("Режим: Шаблоны · нажмите Alt+3 на стартовой позиции");
+                        return;
+                    }
+
+                    InvalidateScanState(requestRescan: _isRunning, forceCalculate: _isRunning);
+                    _logger.Warn("ONNX recognizer unavailable; switched via Alt+M to Template (ready).");
+                    RedrawOverlay();
+                    UpdateUI("Режим: Шаблоны · готов");
+                    if (_isRunning && HasValidBoardBounds())
+                        _ = RunScanAndSuggestAsync(forceCalculate: true);
+                    return;
             }
-
-            _useOnnxActive = false;
-            _settings.UseOnnxRecognizer = false;
-            PersistRecognizerSetting();
-
-            CancelHumanDelay();
-            ResetBoardTracking();
-            ClearGraphics();
-
-            if (!_templateRecognizer.IsReady)
-            {
-                _isRunning = false;
-                _scanTimer.Stop();
-                InvalidateScanState(requestRescan: false, forceCalculate: false);
-                _logger.Info("Recognizer switched via Alt+M: Template (waiting for Alt+3 calibration).");
-                RedrawOverlay();
-                UpdateUI("Режим: Шаблоны · нажмите Alt+3 на стартовой позиции");
-                return;
-            }
-
-            InvalidateScanState(requestRescan: _isRunning, forceCalculate: _isRunning);
-            _logger.Info("Recognizer switched via Alt+M: Template (ready).");
-            RedrawOverlay();
-            UpdateUI("Режим: Шаблоны · готов");
-            if (_isRunning && HasValidBoardBounds())
-                _ = RunScanAndSuggestAsync(forceCalculate: true);
         }
 
         private void PersistRecognizerSetting()
@@ -1345,6 +1521,9 @@ namespace ChGhost
 
         private void ResetAllCalibration()
         {
+            // Отменяем отложенное сохранение: тик дебаунса через 500 мс не должен
+            // пересоздавать удаляемый ниже board_auto_v13_p{N}.json.
+            CancelPendingProfileSave();
             InvalidateScanState();
             _isRunning = false;
             _scanTimer.Stop();
@@ -1356,7 +1535,15 @@ namespace ChGhost
             ResetBoardTracking();
 
             string cfgPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, GetActiveDbFileName());
-            if (File.Exists(cfgPath)) File.Delete(cfgPath);
+            try
+            {
+                if (File.Exists(cfgPath)) File.Delete(cfgPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.ExternalException)
+            {
+                _logger.Error($"Unable to delete profile file '{cfgPath}'.", ex);
+                UpdateUI("Калибровка сброшена, но файл профиля не удалён.");
+            }
             ClearGraphics();
             _logger.Info($"[П{_activeProfile}] Калибровка сброшена.");
             UpdateUI("Калибровка сброшена. Задайте углы: Alt+1 и Alt+2.");
@@ -1364,10 +1551,37 @@ namespace ChGhost
 
         private void SaveConfig()
         {
-            SavedConfig cfg = (!_useOnnxActive || _templateRecognizer.IsReady)
-                ? _templateRecognizer.ExportCalibration()
-                : new SavedConfig();
+            // Всегда экспортируем калибровку шаблонов: в ONNX-режиме частичная
+            // (1–11 классов) калибровка не должна затираться пустым SavedConfig.
+            SavedConfig cfg = _templateRecognizer.ExportCalibration();
             WriteProfileConfig(cfg);
+        }
+
+        private void ScheduleProfileSave()
+        {
+            _profileSaveDebounce.Schedule();
+            _profileSaveDebounceTimer.Stop();
+            _profileSaveDebounceTimer.Start();
+        }
+
+        /// <summary>
+        /// Немедленно выполняет запланированное отложенное сохранение (если оно есть):
+        /// перед сменой профиля и при закрытии приложения, чтобы данные старого
+        /// профиля не были записаны в файл нового.
+        /// </summary>
+        private void FlushPendingProfileSave()
+        {
+            if (!_profileSaveDebounce.TryTakePending())
+                return;
+            _profileSaveDebounceTimer.Stop();
+            SaveConfig();
+        }
+
+        /// <summary>Отменяет отложенное сохранение без записи (сброс калибровки удаляет файл профиля).</summary>
+        private void CancelPendingProfileSave()
+        {
+            _profileSaveDebounce.Cancel();
+            _profileSaveDebounceTimer.Stop();
         }
 
         private void WriteProfileConfig(SavedConfig cfg)
@@ -1375,11 +1589,11 @@ namespace ChGhost
             string cfgPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, GetActiveDbFileName());
             try
             {
-                cfg.TopLeftX = _topLeft.X;
-                cfg.TopLeftY = _topLeft.Y;
-                cfg.BottomRightX = _bottomRight.X;
-                cfg.BottomRightY = _bottomRight.Y;
-                File.WriteAllText(cfgPath, JsonSerializer.Serialize(cfg));
+                cfg.TopLeftX = _topLeft?.X ?? 0;
+                cfg.TopLeftY = _topLeft?.Y ?? 0;
+                cfg.BottomRightX = _bottomRight?.X ?? 0;
+                cfg.BottomRightY = _bottomRight?.Y ?? 0;
+                SettingsStore.WriteAllTextAtomic(cfgPath, JsonSerializer.Serialize(cfg));
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {
@@ -1388,6 +1602,15 @@ namespace ChGhost
                 UpdateUI();
             }
         }
+
+        /// <summary>
+        /// Ненулевые координаты углов в SavedConfig означают реальную калибровку;
+        /// полностью нулевые — пустой профиль, который не должен подменять
+        /// отсутствие углов и блокировать legacy-миграцию board_auto_v12.json.
+        /// internal для юнит-тестирования решения из LoadConfig.
+        /// </summary>
+        internal static bool HasCalibratedCorners(SavedConfig cfg) =>
+            cfg.TopLeftX != 0 || cfg.TopLeftY != 0 || cfg.BottomRightX != 0 || cfg.BottomRightY != 0;
 
         private void LoadConfig()
         {
@@ -1411,8 +1634,14 @@ namespace ChGhost
                     if (cfg != null)
                     {
                         _templateRecognizer.ImportCalibration(cfg);
-                        _topLeft = new Point(cfg.TopLeftX, cfg.TopLeftY);
-                        _bottomRight = new Point(cfg.BottomRightX, cfg.BottomRightY);
+                        // Полностью нулевые координаты — пустой профиль: углы остаются
+                        // null, чтобы не блокировать legacy-миграцию board_auto_v12.json
+                        // и не путать пустой профиль с реальным углом (0,0).
+                        if (HasCalibratedCorners(cfg))
+                        {
+                            _topLeft = new Point(cfg.TopLeftX, cfg.TopLeftY);
+                            _bottomRight = new Point(cfg.BottomRightX, cfg.BottomRightY);
+                        }
                         if (_templateRecognizer.IsReady || (IsUsingOnnxRecognizer && HasValidBoardBounds()))
                             return;
                     }
@@ -1446,7 +1675,7 @@ namespace ChGhost
                 try
                 {
                     var legacyCfg = JsonSerializer.Deserialize<SavedConfig>(File.ReadAllText(legacyPath));
-                    if (legacyCfg != null && _topLeft == Point.Empty && _bottomRight == Point.Empty)
+                    if (legacyCfg != null && !_topLeft.HasValue && !_bottomRight.HasValue)
                     {
                         _topLeft = new Point(legacyCfg.TopLeftX, legacyCfg.TopLeftY);
                         _bottomRight = new Point(legacyCfg.BottomRightX, legacyCfg.BottomRightY);
@@ -1472,9 +1701,11 @@ namespace ChGhost
             _isRunning = !_isRunning;
             if (_isRunning)
             {
-                InvalidateScanState();
-                ResetBoardTracking();
-                ClearGraphics();
+                PrepareExplicitFullRescan(
+                    () => InvalidateScanState(),
+                    InvalidateOnnxCache,
+                    ResetBoardTracking,
+                    ClearGraphics);
                 // Возобновление после паузы всегда стартует с обычного интервала сканирования
                 // (сброс возможного occlusion-backoff до первого тика).
                 if (_occlusionBackoffActive)
@@ -1537,8 +1768,8 @@ namespace ChGhost
 
         private System.Windows.Rect GetBoardDipRect()
         {
-            System.Windows.Point topLeft = ScreenToOverlayDip(_topLeft);
-            System.Windows.Point bottomRight = ScreenToOverlayDip(_bottomRight);
+            System.Windows.Point topLeft = ScreenToOverlayDip(_topLeft!.Value);
+            System.Windows.Point bottomRight = ScreenToOverlayDip(_bottomRight!.Value);
             return new System.Windows.Rect(topLeft, bottomRight);
         }
 
@@ -1643,7 +1874,7 @@ namespace ChGhost
                     sync.UpdatedRect.Top,
                     sync.UpdatedRect.Width,
                     sync.UpdatedRect.Height));
-                SaveConfig();
+                ScheduleProfileSave();
                 InvalidateOnnxCache();
                 RedrawOverlayIfNeeded(_lastStableFullFen);
                 _logger.Info($"[WINDOW] Window moved; synced board bounds to {sync.UpdatedRect.Left},{sync.UpdatedRect.Top} -> {sync.UpdatedRect.Right},{sync.UpdatedRect.Bottom}");
@@ -1795,7 +2026,10 @@ namespace ChGhost
             if (_isScanning || !HasValidBoardBounds() || !HasValidSignatures()) return;
 
             if (!forceCalculate && Win32Interop.IsLeftMouseButtonDown())
+            {
+                _gameStateTracker.ResetPendingTransition();
                 return;
+            }
 
             if (!SyncTargetWindowBounds(out BoardRect validBounds))
                 return;
@@ -1810,15 +2044,12 @@ namespace ChGhost
             ScanGateAction gate = _stabilityGuard.BeginScanCheck(isOccludedNow);
             if (isOccludedNow)
             {
+                _gameStateTracker.ResetPendingTransition();
                 if (gate.JustEnteredOcclusion)
                 {
                     _logger.Info("[OCCLUSION] Board occluded by upper window or minimized; pausing scans.");
                     _lastBoardVisible = false;
-                    _lastBestMove = "";
-                    _lastMoveRussianText = "";
-                    _lastMoveIsCastling = false;
-                    _advisorMoves.Clear();
-                    ClearGraphics();
+                    ClearDisplayedHintAndOverlay();
                     UpdateUI("Доска перекрыта");
                 }
 
@@ -1875,6 +2106,8 @@ namespace ChGhost
                     if (!onnxRecognizer.LastBoardVisible)
                     {
                         _stabilityGuard.ReportVisualOcclusion();
+                        _gameStateTracker.ResetPendingTransition();
+                        ClearDisplayedHintState();
                         if (_lastBoardVisible)
                         {
                             _logger.Info("Board is occluded; pausing board scans.");
@@ -1889,10 +2122,6 @@ namespace ChGhost
                             _occlusionBackoffActive = true;
                             _scanTimer.Interval = GetOcclusionBackoffInterval();
                         }
-                        _lastBestMove = "";
-                        _lastMoveRussianText = "";
-                        _lastMoveIsCastling = false;
-                        _advisorMoves.Clear();
                         await MaybeUnloadIdleEngineAsync();
                         return;
                     }
@@ -1909,15 +2138,14 @@ namespace ChGhost
                     hasSufficientConfidence = !confDecision.IsLowConfidence;
                     if (confDecision.IsLowConfidence)
                     {
+                        _gameStateTracker.ResetPendingTransition();
                         _logger.Warn($"[VISION] Low ONNX confidence: mean={recognition.MeanConfidence:F3}, min={recognition.MinConfidence:F3} (< {ScanStabilityGuard.DefaultMinConfidenceThreshold:F2}); skipping frame.");
                         if (confDecision.ShowStyleWarning)
                         {
-                            _lastBestMove = "";
-                            _lastMoveRussianText = "";
-                            _lastMoveIsCastling = false;
-                            _advisorMoves.Clear();
-                            ClearGraphics();
-                            UpdateUI("Незнакомый стиль фигур · Alt+M шаблоны");
+                            ClearDisplayedHintAndOverlay();
+                            UpdateUI(IsOnnxModelFileAvailable()
+                                ? "Низкая уверенность ONNX · проверьте доску и перекрытия"
+                                : "Незнакомый стиль фигур · Alt+M шаблоны");
                         }
                         await MaybeUnloadIdleEngineAsync();
                         return;
@@ -1943,6 +2171,7 @@ namespace ChGhost
                     hasSufficientConfidence);
                 if (recoveryDecision.IsSettling)
                 {
+                    _gameStateTracker.ResetPendingTransition();
                     await MaybeUnloadIdleEngineAsync();
                     return;
                 }
@@ -1956,6 +2185,14 @@ namespace ChGhost
                     SaveConfig();
                     UpdateUI();
                     _logger.Info($"[ORIENT] Auto-flipped playAsBlack={_playAsBlack} from live board (confirmed by 2 frames).");
+                }
+                else if (ShouldDeferScanForPendingOppositeFlip(confirmedAutoFlip, pendingFlip, _playAsBlack))
+                {
+                    // Доска вероятно перевернулась — ждём подтверждения автоповорота на следующем кадре,
+                    // не пропуская перевёрнутую матрицу в трекер и движок (даже при forceCalculate).
+                    _gameStateTracker.ResetPendingTransition();
+                    await MaybeUnloadIdleEngineAsync();
+                    return;
                 }
 
                 if (recoveryDecision.RecoveryJustCompleted && !forceCalculate)
@@ -1974,25 +2211,48 @@ namespace ChGhost
                 {
                     _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
                     _debugInfo = "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.";
+                    ClearDisplayedHintAndOverlay();
+                    await MaybeUnloadIdleEngineAsync();
                     UpdateUI();
                     return;
                 }
 
-                char[,] stableGrid = tracking.Grid;
-                _currentGrid = stableGrid;
-                _debugInfo = "";
-
                 string fullFen = BuildFullFen(tracking, playAsBlackSnap);
-                _lastStableFullFen = fullFen;
+                if (tracking.IsIllegalPosition)
+                {
+                    if (fullFen != _lastIllegalFen)
+                    {
+                        _logger.Info($"[SKIP] Illegal FEN: {tracking.IllegalReason} | fen={fullFen}");
+                        _lastIllegalFen = fullFen;
+                    }
+                    _debugInfo = $"Нелегальная позиция: {tracking.IllegalReason}";
+                    ClearDisplayedHintAndOverlay();
+                    await MaybeUnloadIdleEngineAsync();
+                    UpdateUI(_debugInfo);
+                    return;
+                }
 
                 if (tracking.IsUnchanged)
                 {
                     if (recoveryDecision.RecoveryJustCompleted && !tracking.IsWaitingForOpponent && string.IsNullOrEmpty(_lastBestMove))
                     {
                         tracking = _gameStateTracker.Update(recognition, forceCalculate: true, playAsBlackSnap);
+                        if (!tracking.IsValid)
+                        {
+                            _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
+                            _debugInfo = "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.";
+                            ClearDisplayedHintAndOverlay();
+                            await MaybeUnloadIdleEngineAsync();
+                            UpdateUI();
+                            return;
+                        }
+                        fullFen = BuildFullFen(tracking, playAsBlackSnap);
                     }
                     else
                     {
+                        _currentGrid = tracking.Grid;
+                        _debugInfo = "";
+                        _lastStableFullFen = fullFen;
                         await MaybeUnloadIdleEngineAsync();
                         if (recoveryDecision.RecoveryJustCompleted && tracking.IsWaitingForOpponent)
                             UpdateUI("Ожидание хода соперника…");
@@ -2001,12 +2261,31 @@ namespace ChGhost
                     }
                 }
 
+                char[,] stableGrid = tracking.Grid;
+                var (isLegal, illegalReason) = ValidateTrackingBeforeCommit(tracking, playAsBlackSnap);
+                if (!isLegal)
+                {
+                    if (forceCalculate)
+                        _gameStateTracker.Reset();
+                    if (fullFen != _lastIllegalFen)
+                    {
+                        _logger.Info($"[SKIP] Illegal FEN: {illegalReason} | fen={fullFen}");
+                        _lastIllegalFen = fullFen;
+                    }
+                    _debugInfo = $"Нелегальная позиция: {illegalReason}";
+                    ClearDisplayedHintAndOverlay();
+                    await MaybeUnloadIdleEngineAsync();
+                    UpdateUI(_debugInfo);
+                    return;
+                }
+
+                _currentGrid = stableGrid;
+                _debugInfo = "";
+                _lastStableFullFen = fullFen;
+
                 if (tracking.IsWaitingForOpponent)
                 {
-                    _lastBestMove = "";
-                    _lastMoveRussianText = "";
-                    _lastMoveIsCastling = false;
-                    _advisorMoves.Clear();
+                    ClearDisplayedHintState();
                     await MaybeUnloadIdleEngineAsync();
                     RedrawOverlayIfNeeded(fullFen);
                     UpdateUI("Ожидание хода соперника…");
@@ -2022,20 +2301,6 @@ namespace ChGhost
 
                 _activeFen = fullFen;
                 int moveTimeMs = _isBlitzTurboMode ? _settings.MoveTimeBlitzMs : _settings.MoveTimeRapidMs;
-
-                var (isLegal, illegalReason) = FenLegalityValidator.Validate(stableGrid, whiteToMove: !playAsBlackSnap);
-                if (!isLegal)
-                {
-                    if (fullFen != _lastIllegalFen)
-                    {
-                        _logger.Info($"[SKIP] Illegal FEN: {illegalReason} | fen={fullFen}");
-                        _lastIllegalFen = fullFen;
-                    }
-                    _debugInfo = $"Нелегальная позиция: {illegalReason}";
-                    await MaybeUnloadIdleEngineAsync();
-                    UpdateUI(_debugInfo);
-                    return;
-                }
 
                 _advisorMoves.Clear();
                 bool isAdvisorMode = _settings.StealthHumanize && _settings.ShowAdvisorArrows;
@@ -2281,9 +2546,10 @@ namespace ChGhost
             return task;
         }
 
-        private static string BuildFullFen(TrackingUpdate tracking, bool playAsBlack)
+        internal static string BuildFullFen(TrackingUpdate tracking, bool playAsBlack)
         {
-            char turn = playAsBlack ? 'b' : 'w';
+            bool whiteToMove = tracking.WhiteToMove ?? !playAsBlack;
+            char turn = whiteToMove ? 'w' : 'b';
             string epTarget = tracking.EnPassantTarget;
             bool epMatchesTurn = epTarget != "-" && epTarget.Length == 2
                 && ((turn == 'w' && epTarget[1] == '6') || (turn == 'b' && epTarget[1] == '3'));
@@ -2379,18 +2645,16 @@ namespace ChGhost
                     bool isWhite = char.IsUpper(p);
                     var badge = new Border
                     {
-                        Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(200, 15, 20, 25)),
-                        CornerRadius = new CornerRadius(3),
-                        Padding = new Thickness(3, 0, 3, 0),
+                        Background = XRayBadgeBackground,
+                        CornerRadius = XRayBadgeCornerRadius,
+                        Padding = XRayBadgePadding,
                         Child = new TextBlock
                         {
                             Text = GetRussianPieceShort(p),
-                            FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+                            FontFamily = XRayFontFamily,
                             FontWeight = FontWeights.Bold,
                             FontSize = 11,
-                            Foreground = isWhite
-                                ? new SolidColorBrush(System.Windows.Media.Color.FromRgb(0, 255, 136))
-                                : new SolidColorBrush(System.Windows.Media.Color.FromRgb(255, 140, 50))
+                            Foreground = isWhite ? XRayWhiteForeground : XRayBlackForeground
                         }
                     };
                     Canvas.SetLeft(badge, startX + c * cellW + 3);
@@ -2436,6 +2700,19 @@ namespace ChGhost
         private static readonly SolidColorBrush ArrowOutlineBrush = CreateFrozenBrush(System.Windows.Media.Color.FromArgb(204, 0, 0, 0));
         private static readonly SolidColorBrush RunningHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(0, 255, 136));
         private static readonly SolidColorBrush PausedHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(255, 200, 60));
+
+        internal static readonly SolidColorBrush XRayBadgeBackground =
+            CreateFrozenBrush(System.Windows.Media.Color.FromArgb(200, 15, 20, 25));
+
+        internal static readonly SolidColorBrush XRayWhiteForeground = RunningHeaderBrush;
+
+        internal static readonly SolidColorBrush XRayBlackForeground =
+            CreateFrozenBrush(System.Windows.Media.Color.FromRgb(255, 140, 50));
+
+        internal static readonly System.Windows.Media.FontFamily XRayFontFamily = new("Consolas");
+
+        private static readonly CornerRadius XRayBadgeCornerRadius = new(3);
+        private static readonly Thickness XRayBadgePadding = new(3, 0, 3, 0);
 
         private static SolidColorBrush CreateFrozenBrush(System.Windows.Media.Color color)
         {
@@ -2604,6 +2881,12 @@ namespace ChGhost
                         await Task.WhenAny(asyncEng.DisposeAsync().AsTask(), Task.Delay(1500));
                     else
                         (_engine as IDisposable)?.Dispose();
+                }
+                catch { }
+
+                try
+                {
+                    FlushPendingProfileSave();
                 }
                 catch { }
 

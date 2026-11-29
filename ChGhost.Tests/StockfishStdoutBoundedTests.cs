@@ -76,6 +76,69 @@ public class StockfishStdoutBoundedTests
         Assert.Contains("bounded output buffer", readException.InnerException!.Message);
     }
 
+    [Fact]
+    public async Task CompleteOutputChannel_DisposedProcess_CompletesChannelWithoutReadingError()
+    {
+        // Штатная остановка может освободить Process до того, как читатель
+        // дойдёт до завершения: доступ к HasExited/ExitCode бросает
+        // ObjectDisposedException/InvalidOperationException, которые не должны
+        // попадать в лог как «Error while reading Stockfish output.».
+        var process = new Process();
+        process.Dispose();
+
+        var channel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = true
+        });
+
+        StockfishEngine.CompleteOutputChannel(process, channel.Writer);
+
+        Assert.True(channel.Reader.Completion.IsCompleted);
+        var closed = await Assert.ThrowsAsync<ChannelClosedException>(
+            () => channel.Reader.ReadAsync().AsTask());
+        Assert.Null(closed.InnerException);
+    }
+
+    [Fact]
+    public async Task CompleteOutputChannel_ExitedProcess_SurfacesExitCodeThroughChannel()
+    {
+        string cmdPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+        Assert.True(File.Exists(cmdPath));
+        using var process = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = cmdPath,
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                CreateNoWindow = true
+            }
+        };
+        Assert.True(process.Start());
+        process.StandardInput.WriteLine("exit");
+        process.StandardInput.Flush();
+        // Без синхронного WaitForExit: с перенаправленным stdout он известен дедлоком.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (!process.HasExited && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        Assert.True(process.HasExited);
+
+        var channel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
+        {
+            SingleReader = true,
+            SingleWriter = true
+        });
+
+        StockfishEngine.CompleteOutputChannel(process, channel.Writer);
+
+        var closed = await Assert.ThrowsAsync<ChannelClosedException>(
+            () => channel.Reader.ReadAsync().AsTask());
+        var failure = Assert.IsType<InvalidOperationException>(closed.InnerException);
+        Assert.Contains("exited with code", failure.Message, StringComparison.Ordinal);
+    }
+
     private sealed class TestLogger : IAppLogger
     {
         public void Info(string message) { }

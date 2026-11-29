@@ -260,6 +260,50 @@ public class ChessHistoryTrackerTests
         Assert.Equal(6, promo.FullmoveNumber);
     }
 
+    [Fact]
+    public void WhiteToMoveTracksStartKnightReturnAndUnknownHistory()
+    {
+        var tracker = new ChessHistoryTracker();
+
+        ChessHistorySnapshot startSnap = tracker.Update(StartGrid());
+        Assert.Equal(HistoryConfidence.Tracked, startSnap.Confidence);
+        Assert.True(startSnap.WhiteToMove);
+
+        char[,] afterNf3 = Move(StartGrid(), 7, 6, 5, 5);
+        ChessHistorySnapshot afterWhite = tracker.Update(afterNf3);
+        Assert.False(afterWhite.WhiteToMove);
+
+        char[,] afterNf6 = Move(afterNf3, 0, 6, 2, 5);
+        ChessHistorySnapshot afterBlack = tracker.Update(afterNf6);
+        Assert.True(afterBlack.WhiteToMove);
+
+        char[,] afterNg1 = Move(afterNf6, 5, 5, 7, 6);
+        ChessHistorySnapshot whiteReturned = tracker.Update(afterNg1);
+        Assert.False(whiteReturned.WhiteToMove);
+
+        char[,] returnedStart = Move(afterNg1, 2, 5, 0, 6);
+        ChessHistorySnapshot bothReturned = tracker.Update(returnedStart);
+        Assert.Equal(HistoryConfidence.Tracked, bothReturned.Confidence);
+        Assert.True(bothReturned.WhiteToMove);
+
+        // Skipped halfmoves -> Unknown -> null
+        char[,] skipped = Move(Move(returnedStart, 6, 4, 4, 4), 1, 4, 3, 4);
+        ChessHistorySnapshot unknownSnap = tracker.Update(skipped);
+        Assert.Equal(HistoryConfidence.Unknown, unknownSnap.Confidence);
+        Assert.Null(unknownSnap.WhiteToMove);
+
+        // New starting game after midgame/unknown -> resets cleanly to WhiteToMove = true
+        ChessHistorySnapshot newGame = tracker.Update(StartGrid());
+        Assert.Equal(HistoryConfidence.Tracked, newGame.Confidence);
+        Assert.True(newGame.WhiteToMove);
+
+        // Direct midgame start -> null
+        var midgameTracker = new ChessHistoryTracker();
+        ChessHistorySnapshot midgameStart = midgameTracker.Update(Grid((7, 4, 'K'), (0, 4, 'k'), (4, 4, 'P')));
+        Assert.Equal(HistoryConfidence.Unknown, midgameStart.Confidence);
+        Assert.Null(midgameStart.WhiteToMove);
+    }
+
     private static char[,] CastlingGrid() => Grid(
         (7, 4, 'K'), (7, 0, 'R'), (7, 7, 'R'),
         (0, 4, 'k'), (0, 0, 'r'), (0, 7, 'r'));

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Threading.Channels;
 using ChGhost.Core.Contracts;
 using ChGhost.Core.Models;
@@ -429,11 +430,27 @@ public sealed class StockfishEngine : IChessEngine
     /// <summary>internal для юнит-тестирования переполнения bounded-канала stdout.</summary>
     internal async Task ReadOutputAsync(Process process, ChannelWriter<string> writer)
     {
+        var lineReader = new BoundedStdoutReader(process.StandardOutput.BaseStream);
         try
         {
             while (true)
             {
-                string? line = await process.StandardOutput.ReadLineAsync().ConfigureAwait(false);
+                string? line;
+                try
+                {
+                    line = await lineReader.ReadLineAsync().ConfigureAwait(false);
+                }
+                catch (OutputLineOverflowException)
+                {
+                    // Строка stdout превысила лимит без '\n': считаем это тем же флудом,
+                    // что и переполнение bounded-канала, и терминируем процесс.
+                    Interlocked.Increment(ref _stdoutOverflowKillCount);
+                    _logger.Error($"Stockfish stdout line exceeded {MaxLineLength} bytes without a newline; terminating the engine process.");
+                    writer.TryComplete(new InvalidOperationException("Stockfish emitted an overlong stdout line without a newline."));
+                    TerminateFloodedProcess(process);
+                    return;
+                }
+
                 if (line == null)
                     break;
                 if (line.StartsWith("info string CRITICAL ERROR", StringComparison.Ordinal))
@@ -449,9 +466,7 @@ public sealed class StockfishEngine : IChessEngine
                     return;
                 }
             }
-            writer.TryComplete(process.HasExited
-                ? new InvalidOperationException($"Stockfish exited with code {process.ExitCode}.")
-                : null);
+            CompleteOutputChannel(process, writer);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
         {
@@ -460,8 +475,114 @@ public sealed class StockfishEngine : IChessEngine
         }
     }
 
+    /// <summary>
+    /// Завершает выходной канал после EOF stdout. internal для юнит-тестирования:
+    /// штатная остановка может освободить Process до того, как читатель дойдёт
+    /// сюда, поэтому доступ к HasExited/ExitCode не должен бросать и попадать
+    /// в лог как ложная ошибка «Error while reading Stockfish output.».
+    /// </summary>
+    internal static void CompleteOutputChannel(Process process, ChannelWriter<string> writer)
+    {
+        int? exitCode = null;
+        try
+        {
+            if (process.HasExited)
+                exitCode = process.ExitCode;
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
+        {
+            // Штатная остановка уже освободила Process — код завершения недоступен,
+            // это не ошибка чтения stdout.
+        }
+
+        writer.TryComplete(exitCode.HasValue
+            ? new InvalidOperationException($"Stockfish exited with code {exitCode}.")
+            : null);
+    }
+
     internal static string TruncateLine(string line) =>
         string.IsNullOrEmpty(line) || line.Length <= MaxLineLength ? line : line[..MaxLineLength];
+
+    /// <summary>Потоковая строка stdout превысила MaxLineLength байт без '\n'.</summary>
+    internal sealed class OutputLineOverflowException : Exception
+    {
+        public OutputLineOverflowException()
+            : base($"Stockfish stdout line exceeded {MaxLineLength} bytes without a newline.")
+        {
+        }
+    }
+
+    /// <summary>
+    /// Читает stdout построчно блоками с жёстким лимитом длины строки
+    /// (StockfishEngine.MaxLineLength байт до '\n'), в отличие от
+    /// неограниченного StreamReader.ReadLineAsync.
+    /// </summary>
+    internal sealed class BoundedStdoutReader
+    {
+        private const int ChunkSize = 8192;
+        private readonly Stream _stream;
+        private readonly byte[] _carry = new byte[ChunkSize];
+        private int _carryLength;
+        private readonly byte[] _line = new byte[MaxLineLength + 1];
+        private readonly byte[] _chunk = new byte[ChunkSize];
+        private int _lineLength;
+
+        public BoundedStdoutReader(Stream stream)
+        {
+            _stream = stream;
+        }
+
+        /// <summary>
+        /// Возвращает следующую строку без '\n' (хвостовой '\r' срезается),
+        /// null при EOF. Бросает OutputLineOverflowException при переполнении строки.
+        /// </summary>
+        public async Task<string?> ReadLineAsync()
+        {
+            while (true)
+            {
+                for (int i = 0; i < _carryLength; i++)
+                {
+                    if (_carry[i] == (byte)'\n')
+                    {
+                        string completed = DecodeLine();
+                        int rest = _carryLength - i - 1;
+                        if (rest > 0)
+                            Buffer.BlockCopy(_carry, i + 1, _carry, 0, rest);
+                        _carryLength = rest;
+                        return completed;
+                    }
+
+                    AppendByte(_carry[i]);
+                }
+                _carryLength = 0;
+
+                int read = await _stream.ReadAsync(_chunk, 0, _chunk.Length).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    if (_lineLength > 0)
+                        return DecodeLine();
+                    return null;
+                }
+
+                Buffer.BlockCopy(_chunk, 0, _carry, 0, read);
+                _carryLength = read;
+            }
+        }
+
+        private void AppendByte(byte value)
+        {
+            if (_lineLength >= MaxLineLength)
+                throw new OutputLineOverflowException();
+            _line[_lineLength++] = value;
+        }
+
+        private string DecodeLine()
+        {
+            string text = Encoding.UTF8.GetString(_line, 0, _lineLength);
+            _lineLength = 0;
+            return text.EndsWith('\r') ? text[..^1] : text;
+        }
+    }
 
     private void TerminateFloodedProcess(Process process)
     {
@@ -728,8 +849,10 @@ public sealed class StockfishEngine : IChessEngine
         }
         finally
         {
-            job?.Dispose();
-            process.Dispose();
+            // Читателя stdout дожидаемся ДО освобождения процесса: Dispose
+            // закрывает пайп stdout, и незавершённое чтение бросает
+            // ObjectDisposedException, который иначе логируется как ложная
+            // ошибка «Error while reading Stockfish output.» при штатной остановке.
             if (outputReader != null)
             {
                 try
@@ -741,6 +864,8 @@ public sealed class StockfishEngine : IChessEngine
                     _logger.Error("Timed out while closing the Stockfish output reader.", ex);
                 }
             }
+            job?.Dispose();
+            process.Dispose();
         }
     }
 

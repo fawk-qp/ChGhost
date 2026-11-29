@@ -217,6 +217,9 @@ public sealed class TemplateRecognizer : ICalibratableRecognizer
     public void ImportCalibration(SavedConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
+        // Валидация и клонирование до мутации состояния: битый JSON не должен
+        // оставлять распознаватель с частично применёнными цветовыми профилями.
+        Dictionary<char, List<PieceTemplate>> cloned = CloneAndValidateSignatures(config);
         lock (_sync)
         {
             _whiteBodyR = config.WhiteBodyR;
@@ -225,8 +228,34 @@ public sealed class TemplateRecognizer : ICalibratableRecognizer
             _blackBodyR = config.BlackBodyR;
             _blackBodyG = config.BlackBodyG;
             _blackBodyB = config.BlackBodyB;
-            _pieceSignatures = CloneSignatures(config.Signatures ?? new Dictionary<char, List<PieceTemplate>>());
+            _pieceSignatures = cloned;
         }
+    }
+
+    private static Dictionary<char, List<PieceTemplate>> CloneAndValidateSignatures(SavedConfig config)
+    {
+        if (config.Signatures is null)
+            throw new ArgumentException("Calibration signatures are missing.", nameof(config));
+
+        int expectedPatchLength = PATCH_SIZE * PATCH_SIZE;
+        var cloned = new Dictionary<char, List<PieceTemplate>>(config.Signatures.Count);
+        foreach (var pair in config.Signatures)
+        {
+            if (pair.Value is null)
+                throw new ArgumentException($"Calibration signature list for '{pair.Key}' is null.", nameof(config));
+
+            var templates = new List<PieceTemplate>(pair.Value.Count);
+            foreach (PieceTemplate? template in pair.Value)
+            {
+                if (template is null)
+                    throw new ArgumentException($"Calibration signature for '{pair.Key}' contains a null template.", nameof(config));
+                if (template.EdgePatch is null || template.EdgePatch.Length != expectedPatchLength)
+                    throw new ArgumentException($"Calibration signature for '{pair.Key}' has a missing or invalid edge patch.", nameof(config));
+                templates.Add(ClonePieceTemplate(template));
+            }
+            cloned[pair.Key] = templates;
+        }
+        return cloned;
     }
 
     public BoardRecognitionResult Recognize(Bitmap board, bool playAsBlack)

@@ -214,6 +214,37 @@ public class SettingsStoreTests
         Assert.True(reloadedDirect.CaptureTargetWindowDirect);
     }
 
+    [Fact]
+    public void CorruptSettingsJsonIsBackedUpBeforeDefaultsRewrite()
+    {
+        using var directory = new TemporaryDirectory();
+        string path = Path.Combine(directory.Path, "settings.json");
+        const string corruptContent = "{broken-settings";
+        File.WriteAllText(path, corruptContent);
+
+        AppSettings settings = new SettingsStore(path, new TestLogger()).Load();
+
+        Assert.Equal(64, settings.EngineHashMb);
+        string backupPath = path + ".corrupt.bak";
+        Assert.True(File.Exists(backupPath));
+        Assert.Equal(corruptContent, File.ReadAllText(backupPath));
+        // Исходный файл перезаписан валидными дефолтами.
+        Assert.True(JsonDocument.Parse(File.ReadAllText(path)).RootElement.ValueKind == JsonValueKind.Object);
+    }
+
+    [Fact]
+    public void WriteAllTextAtomicOverwritesAndLeavesNoTmpFile()
+    {
+        using var directory = new TemporaryDirectory();
+        string path = Path.Combine(directory.Path, "nested", "profile.json");
+
+        SettingsStore.WriteAllTextAtomic(path, "{\"v\":1}");
+        SettingsStore.WriteAllTextAtomic(path, "{\"v\":2}");
+
+        Assert.Equal("{\"v\":2}", File.ReadAllText(path));
+        Assert.False(File.Exists(path + ".tmp"));
+    }
+
     private sealed class TestLogger : IAppLogger
     {
         public List<string> Errors { get; } = new();

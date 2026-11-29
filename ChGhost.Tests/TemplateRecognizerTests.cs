@@ -81,6 +81,115 @@ public class TemplateRecognizerTests
         Assert.Equal(beforeDiscard.WhiteBodyR, afterDiscard.WhiteBodyR);
     }
 
+    [Fact]
+    public void ImportCalibration_PartialSignaturesSurviveExportImportRoundTrip()
+    {
+        using Bitmap board = CreateStartingBoard();
+        var source = new TemplateRecognizer();
+        source.CalibratePiece(board, new Square(7, 4), PieceClass.WhiteKing);
+        Assert.Equal(1, source.CalibrationClassCount);
+        Assert.False(source.IsReady);
+
+        SavedConfig exported = source.ExportCalibration();
+        Assert.Single(exported.Signatures);
+
+        var target = new TemplateRecognizer();
+        target.ImportCalibration(exported);
+
+        // Частичная калибровка (1 класс) сохраняется и не считается готовой.
+        Assert.Equal(1, target.CalibrationClassCount);
+        Assert.False(target.IsReady);
+        SavedConfig reexported = target.ExportCalibration();
+        Assert.Single(reexported.Signatures);
+        Assert.True(reexported.Signatures.ContainsKey('K'));
+    }
+
+    [Fact]
+    public void ImportCalibration_RejectsNullSignaturesDictionary()
+    {
+        var recognizer = new TemplateRecognizer();
+        var config = new SavedConfig { Signatures = null! };
+
+        Assert.Throws<ArgumentException>(() => recognizer.ImportCalibration(config));
+        Assert.Equal(0, recognizer.CalibrationClassCount);
+    }
+
+    [Fact]
+    public void ImportCalibration_RejectsNullSignatureList()
+    {
+        var recognizer = new TemplateRecognizer();
+        var config = new SavedConfig
+        {
+            Signatures = new Dictionary<char, List<PieceTemplate>> { ['K'] = null! }
+        };
+
+        Assert.Throws<ArgumentException>(() => recognizer.ImportCalibration(config));
+        Assert.Equal(0, recognizer.CalibrationClassCount);
+    }
+
+    [Fact]
+    public void ImportCalibration_RejectsNullTemplateElement()
+    {
+        var recognizer = new TemplateRecognizer();
+        var config = new SavedConfig
+        {
+            Signatures = new Dictionary<char, List<PieceTemplate>>
+            {
+                ['K'] = new List<PieceTemplate> { null! }
+            }
+        };
+
+        Assert.Throws<ArgumentException>(() => recognizer.ImportCalibration(config));
+        Assert.Equal(0, recognizer.CalibrationClassCount);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(10)]
+    public void ImportCalibration_RejectsNullOrWrongLengthEdgePatch(int? patchLength)
+    {
+        var recognizer = new TemplateRecognizer();
+        var config = new SavedConfig
+        {
+            Signatures = new Dictionary<char, List<PieceTemplate>>
+            {
+                ['K'] = new List<PieceTemplate>
+                {
+                    new PieceTemplate { EdgePatch = patchLength is null ? null! : new double[patchLength.Value] }
+                }
+            }
+        };
+
+        Assert.Throws<ArgumentException>(() => recognizer.ImportCalibration(config));
+        Assert.Equal(0, recognizer.CalibrationClassCount);
+    }
+
+    [Fact]
+    public void ImportCalibration_DoesNotMutateStateOnInvalidInput()
+    {
+        using Bitmap board = CreateStartingBoard();
+        var recognizer = new TemplateRecognizer();
+        recognizer.CalibratePiece(board, new Square(7, 4), PieceClass.WhiteKing);
+        SavedConfig before = recognizer.ExportCalibration();
+
+        var broken = new SavedConfig
+        {
+            WhiteBodyR = 1.0, WhiteBodyG = 2.0, WhiteBodyB = 3.0,
+            BlackBodyR = 4.0, BlackBodyG = 5.0, BlackBodyB = 6.0,
+            Signatures = new Dictionary<char, List<PieceTemplate>>
+            {
+                ['K'] = new List<PieceTemplate> { new PieceTemplate { EdgePatch = new double[5] } }
+            }
+        };
+
+        Assert.Throws<ArgumentException>(() => recognizer.ImportCalibration(broken));
+
+        SavedConfig after = recognizer.ExportCalibration();
+        Assert.Single(after.Signatures);
+        Assert.Equal(before.WhiteBodyR, after.WhiteBodyR);
+        Assert.Equal(before.BlackBodyB, after.BlackBodyB);
+    }
+
     private static Bitmap CreateStartingBoard()
     {
         var bitmap = new Bitmap(640, 640);

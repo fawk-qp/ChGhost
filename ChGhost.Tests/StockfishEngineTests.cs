@@ -167,6 +167,55 @@ public class StockfishEngineTests
         Assert.Contains("setoption name UCI_Elo value 1850", commands);
     }
 
+    [Fact]
+    public async Task BoundedStdoutReader_ReadsLinesAcrossChunkBoundaries()
+    {
+        // Строки длиннее одного 8KB-чунка и с \r\n-завершением.
+        string longToken = new('a', StockfishEngine.MaxLineLength - 10);
+        string payload = $"info depth 1 seldepth 2\r\n{longToken}\r\nbestmove e2e4";
+        await using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(payload));
+        var reader = new StockfishEngine.BoundedStdoutReader(stream);
+
+        Assert.Equal("info depth 1 seldepth 2", await reader.ReadLineAsync());
+        Assert.Equal(longToken, await reader.ReadLineAsync());
+        Assert.Equal("bestmove e2e4", await reader.ReadLineAsync());
+        Assert.Null(await reader.ReadLineAsync());
+    }
+
+    [Fact]
+    public async Task BoundedStdoutReader_AllowsLineOfExactlyMaxLength()
+    {
+        string maxLine = new('x', StockfishEngine.MaxLineLength);
+        await using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(maxLine + "\nnext\n"));
+        var reader = new StockfishEngine.BoundedStdoutReader(stream);
+
+        Assert.Equal(maxLine, await reader.ReadLineAsync());
+        Assert.Equal("next", await reader.ReadLineAsync());
+        Assert.Null(await reader.ReadLineAsync());
+    }
+
+    [Fact]
+    public async Task BoundedStdoutReader_ThrowsOnLineLongerThanMaxWithoutNewline()
+    {
+        string oversized = new('y', StockfishEngine.MaxLineLength + 1);
+        await using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(oversized));
+        var reader = new StockfishEngine.BoundedStdoutReader(stream);
+
+        await Assert.ThrowsAsync<StockfishEngine.OutputLineOverflowException>(() => reader.ReadLineAsync());
+    }
+
+    [Fact]
+    public async Task BoundedStdoutReader_ThrowsOnEndlessLineAcrossMultipleReads()
+    {
+        // 3 x MaxLineLength байт без '\n' — переполнение должно сработать до EOF.
+        var payload = new byte[StockfishEngine.MaxLineLength * 3];
+        Array.Fill(payload, (byte)'z');
+        await using var stream = new MemoryStream(payload);
+        var reader = new StockfishEngine.BoundedStdoutReader(stream);
+
+        await Assert.ThrowsAsync<StockfishEngine.OutputLineOverflowException>(() => reader.ReadLineAsync());
+    }
+
     private static string? FindStockfishExecutable()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);

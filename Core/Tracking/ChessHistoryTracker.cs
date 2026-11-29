@@ -22,7 +22,8 @@ public sealed record ChessHistorySnapshot(
     string EnPassantTarget,
     int HalfmoveClock,
     int FullmoveNumber,
-    HistoryConfidence Confidence);
+    HistoryConfidence Confidence,
+    bool? WhiteToMove = null);
 
 public sealed class ChessHistoryTracker
 {
@@ -395,7 +396,13 @@ public sealed class ChessHistoryTracker
                 (_castling & CastlingMask.BlackKingSide) != 0 ? "k" : "",
                 (_castling & CastlingMask.BlackQueenSide) != 0 ? "q" : "");
 
-        return new ChessHistorySnapshot(castling, _enPassant, _halfmoveClock, _fullmoveNumber, _confidence);
+        bool? whiteToMove = _confidence == HistoryConfidence.Unknown
+            ? null
+            : _lastMoverIsWhite.HasValue
+                ? !_lastMoverIsWhite.Value
+                : true;
+
+        return new ChessHistorySnapshot(castling, _enPassant, _halfmoveClock, _fullmoveNumber, _confidence, whiteToMove);
     }
 
     public static bool IsStartingPosition(char[,] g)

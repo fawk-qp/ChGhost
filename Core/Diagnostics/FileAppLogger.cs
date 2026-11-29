@@ -48,13 +48,21 @@ public sealed class FileAppLogger : IAppLogger
 
     private void RotateIfNeeded()
     {
-        var file = new FileInfo(_logPath);
-        if (!file.Exists || file.Length < MaxFileSize)
-            return;
+        // Ошибки ротации (например, занятый chghost.log.1) не должны блокировать запись в текущий лог.
+        try
+        {
+            var file = new FileInfo(_logPath);
+            if (!file.Exists || file.Length < MaxFileSize)
+                return;
 
-        string previous = _logPath + ".1";
-        if (File.Exists(previous))
-            File.Delete(previous);
-        File.Move(_logPath, previous);
+            string previous = _logPath + ".1";
+            if (File.Exists(previous))
+                File.Delete(previous);
+            File.Move(_logPath, previous);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            System.Diagnostics.Trace.WriteLine($"Unable to rotate application log: {ex}");
+        }
     }
 }

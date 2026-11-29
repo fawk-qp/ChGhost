@@ -12,9 +12,12 @@ public sealed class TrackingUpdate
     public int FullmoveNumber { get; init; } = 1;
     public bool IsDebounced { get; init; }
     public bool IsValid { get; init; } = true;
+    public bool IsIllegalPosition { get; init; }
+    public string? IllegalReason { get; init; }
     public bool IsUnchanged { get; init; }
     public bool IsWaitingForOpponent { get; init; }
     public bool ShouldCalculateMove { get; init; }
+    public bool? WhiteToMove { get; init; }
     public int WhiteKings { get; init; }
     public int BlackKings { get; init; }
     public HistoryConfidence Confidence { get; init; } = HistoryConfidence.Unknown;
