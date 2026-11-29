@@ -60,6 +60,28 @@ public class HotkeyAndRecognizerModeTests
     }
 
     [Theory]
+    [InlineData(true, false, true, 250, false)]   // RecoveryJustCompleted: instant restore, no replayed delay
+    [InlineData(false, false, true, 250, true)]  // Ordinary cache hit: pacing delay replayed (Alt+T contract)
+    [InlineData(false, true, true, 250, false)]   // Alt+R force recalculation: instant
+    [InlineData(false, false, false, 250, false)] // Pacing disabled
+    [InlineData(false, false, true, 0, false)]    // No delay was applied for the cached result
+    public void ShouldReplayCachedPacingDelay_OnlyForNonRecoveryNonForcedCacheHits(
+        bool recoveryJustCompleted,
+        bool forceCalculate,
+        bool humanPacingEnabled,
+        int appliedDelayMs,
+        bool expected)
+    {
+        bool actual = MainWindow.ShouldReplayCachedPacingDelay(
+            recoveryJustCompleted,
+            forceCalculate,
+            humanPacingEnabled,
+            appliedDelayMs);
+
+        Assert.Equal(expected, actual);
+    }
+
+    [Theory]
     [InlineData(false, 450, 450, 450)]  // Rapid preset above the floor keeps its interval
     [InlineData(true, 120, 450, 400)]   // Blitz backs off to the 400 ms floor
     [InlineData(false, 200, 200, 400)]  // User-lowered intervals never speed up during occlusion

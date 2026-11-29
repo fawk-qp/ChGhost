@@ -41,8 +41,7 @@ namespace ChGhost
         private int _activeProfile = 1;
         private readonly TemplateRecognizer _templateRecognizer = new();
         private OnnxBoardRecognizer? _onnxRecognizer;
-        private readonly DeferredDisposer<OnnxBoardRecognizer> _retiredRecognizers =
-            new(TimeSpan.FromSeconds(10), DisposeOnnxRecognizerSafely);
+        private readonly DeferredDisposer<OnnxBoardRecognizer> _retiredRecognizers;
         private readonly EngineResultCache _engineResultCache = new();
         private bool _useOnnxActive;
         private readonly IBoardDetector _boardDetector = new ManualBoardDetector();
@@ -115,6 +114,10 @@ namespace ChGhost
         public MainWindow()
         {
             _logger = new FileAppLogger();
+            _retiredRecognizers = new DeferredDisposer<OnnxBoardRecognizer>(
+                TimeSpan.FromSeconds(10),
+                DisposeOnnxRecognizerSafely,
+                _logger);
             _autoBoardDetector = new AutoBoardDetector(_logger, CaptureVirtualScreen);
             _settingsStore = new SettingsStore(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.json"), _logger);
             _settings = _settingsStore.Load();
@@ -301,6 +304,19 @@ namespace ChGhost
         /// </summary>
         internal static int ComputeOcclusionScanIntervalMs(bool isBlitzTurboMode, int blitzMs, int rapidMs) =>
             Math.Max(isBlitzTurboMode ? blitzMs : rapidMs, OcclusionBackoffIntervalMs);
+
+        /// <summary>
+        /// Реплей pacing-delay (Alt+T) при попадании в кэш Stockfish. После [OCCLUSION]-recovery
+        /// подсказка уже была показана до Alt+Tab и восстанавливается мгновенно (0 мс);
+        /// обычный не-recovery cache-hit сохраняет контракт pre-hint delay.
+        /// Alt+R (forceCalculate) — всегда мгновенно.
+        /// </summary>
+        internal static bool ShouldReplayCachedPacingDelay(
+            bool recoveryJustCompleted,
+            bool forceCalculate,
+            bool humanPacingEnabled,
+            int appliedDelayMs) =>
+            !recoveryJustCompleted && !forceCalculate && humanPacingEnabled && appliedDelayMs > 0;
 
         private TimeSpan GetOcclusionBackoffInterval() =>
             TimeSpan.FromMilliseconds(ComputeOcclusionScanIntervalMs(
@@ -2059,9 +2075,14 @@ namespace ChGhost
                         _advisorMoves.Add(alt);
                     _logger.Info($"[CACHE] Reusing Stockfish result (pv={pvCount}, pick=#{pickIndex}) for unchanged position fen={fullFen}.");
 
-                    // Повторяем применённый ранее pre-hint delay (Alt+T): кэш переиспользует
-                    // расчёт движка, но не должен превращать отложенную подсказку в мгновенную.
-                    if (!forceCalculate && _settings.HumanPacingEnabled && cachedSnapshot.AppliedDelayMs > 0)
+                    // Повторяем применённый ранее pre-hint delay (Alt+T) — кроме recovery:
+                    // сразу после [OCCLUSION] подсказка уже была показана до Alt+Tab
+                    // и восстанавливается мгновенно (0 мс).
+                    if (ShouldReplayCachedPacingDelay(
+                            recoveryDecision.RecoveryJustCompleted,
+                            forceCalculate,
+                            _settings.HumanPacingEnabled,
+                            cachedSnapshot.AppliedDelayMs))
                     {
                         var delayCts = CancellationTokenSource.CreateLinkedTokenSource(scanToken);
                         _humanDelayCts = delayCts;
