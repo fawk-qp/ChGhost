@@ -21,7 +21,9 @@ internal sealed record EngineResultCacheKey(
     int AdvisorMaxGapCp,
     bool PlayAsBlack,
     int ActiveProfile,
-    bool IsBlitzTurboMode)
+    bool IsBlitzTurboMode,
+    string PositionCommand = "",
+    string HistorySignature = "")
 {
     public static EngineResultCacheKey BuildKey(
         string fullFen,
@@ -31,7 +33,9 @@ internal sealed record EngineResultCacheKey(
         bool playAsBlack,
         AppSettings settings,
         int activeProfile,
-        bool isBlitzTurboMode)
+        bool isBlitzTurboMode,
+        string positionCommand = "",
+        string historySignature = "")
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentException.ThrowIfNullOrWhiteSpace(fullFen);
@@ -50,7 +54,9 @@ internal sealed record EngineResultCacheKey(
             settings.AdvisorMaxGapCp,
             playAsBlack,
             activeProfile,
-            isBlitzTurboMode);
+            isBlitzTurboMode,
+            positionCommand,
+            historySignature);
     }
 }
 
@@ -81,7 +87,9 @@ internal sealed class EngineResultCache
         bool playAsBlack,
         AppSettings settings,
         int activeProfile,
-        bool isBlitzTurboMode) =>
+        bool isBlitzTurboMode,
+        string positionCommand = "",
+        string historySignature = "") =>
         EngineResultCacheKey.BuildKey(
             fullFen,
             moveTimeMs,
@@ -90,7 +98,9 @@ internal sealed class EngineResultCache
             playAsBlack,
             settings,
             activeProfile,
-            isBlitzTurboMode);
+            isBlitzTurboMode,
+            positionCommand,
+            historySignature);
 
     private EngineResultCacheKey? _key;
     private EngineResultSnapshot? _snapshot;

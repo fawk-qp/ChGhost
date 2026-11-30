@@ -13,6 +13,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using ChGhost.Core.Chess;
 using ChGhost.Core.Configuration;
 using ChGhost.Core.Contracts;
 using ChGhost.Core.Diagnostics;
@@ -52,6 +53,11 @@ namespace ChGhost
             GameStateTracker.DefaultRequiredStableFrames,
             GameStateTracker.DefaultMinTransitionDwell);
         private readonly ScanStabilityGuard _stabilityGuard = new();
+        private readonly GameHistorySession _gameHistory = new();
+        private int _evaluationHistoryGeneration = -1;
+        private int? _lastRawPv1WhiteCp;
+        private int? _lastEvaluationSwingCp;
+        private string _lastAntiDrawLogKey = "";
 
         private readonly (char fen, string name)[] _manualFixOrder =
         {
@@ -1232,6 +1238,11 @@ namespace ChGhost
             CancelHumanDelay();
             _stabilityGuard.Reset();
             _gameStateTracker.Reset();
+            _gameHistory.Reset();
+            _evaluationHistoryGeneration = -1;
+            _lastRawPv1WhiteCp = null;
+            _lastEvaluationSwingCp = null;
+            _lastAntiDrawLogKey = "";
             _lastBestMove = "";
             _lastMoveRussianText = "";
             _lastMoveIsCastling = false;
@@ -2310,6 +2321,14 @@ namespace ChGhost
                     return;
                 }
 
+                _gameHistory.Update(fullFen);
+                if (_evaluationHistoryGeneration != _gameHistory.Generation)
+                {
+                    _evaluationHistoryGeneration = _gameHistory.Generation;
+                    _lastRawPv1WhiteCp = null;
+                    _lastEvaluationSwingCp = null;
+                }
+
                 _currentGrid = stableGrid;
                 _debugInfo = "";
                 _lastStableFullFen = fullFen;
@@ -2331,13 +2350,35 @@ namespace ChGhost
                 }
 
                 _activeFen = fullFen;
-                int moveTimeMs = _isBlitzTurboMode ? _settings.MoveTimeBlitzMs : _settings.MoveTimeRapidMs;
+                ChessPosition? currentPosition = _gameHistory.Current;
+                int moveTimeMs = BlitzMoveTimeCalculator.GetBaseMoveTime(_settings, _isBlitzTurboMode);
+                if (currentPosition is not null)
+                {
+                    int legalMoveCount = ChessRules.GetLegalMoves(currentPosition).Count;
+                    int? reliableFullmoveNumber = _gameHistory.IsRootedAtStandardStart
+                        ? 1 + _gameHistory.Moves.Count / 2
+                        : null;
+                    moveTimeMs = BlitzMoveTimeCalculator.Calculate(
+                        _settings,
+                        _isBlitzTurboMode,
+                        currentPosition,
+                        legalMoveCount,
+                        reliableFullmoveNumber,
+                        _lastEvaluationSwingCp);
+                }
+                string positionCommand = currentPosition is null
+                    ? $"position fen {fullFen}"
+                    : _gameHistory.BuildPositionCommand(fullFen);
+                string historySignature = _gameHistory.CacheSignature;
 
                 _advisorMoves.Clear();
                 bool isAdvisorMode = _settings.StealthHumanize && _settings.ShowAdvisorArrows;
-                bool useMultiPv = (isAdvisorMode && _settings.MultiPvCount > 1)
+                bool antiDrawActive = currentPosition is not null
+                    && AntiDrawMoveSelector.IsActive(_settings, _isBlitzTurboMode);
+                bool humanizerActive = (isAdvisorMode && _settings.MultiPvCount > 1)
                     || (!_settings.FullStrength && _settings.StealthHumanize && _settings.HumanPacingEnabled && _settings.MultiPvCount > 1);
-                int requestedMultiPv = Math.Clamp(_settings.MultiPvCount, 1, 6);
+                bool useMultiPv = antiDrawActive || humanizerActive;
+                int requestedMultiPv = AntiDrawMoveSelector.GetEffectiveMultiPv(_settings, _isBlitzTurboMode, useMultiPv);
                 IReadOnlyList<CandidateMove> candidates = Array.Empty<CandidateMove>();
                 string bestMove = "(none)";
                 int appliedDelayMs = 0;
@@ -2357,7 +2398,9 @@ namespace ChGhost
                     playAsBlackSnap,
                     _settings,
                     _activeProfile,
-                    _isBlitzTurboMode);
+                    _isBlitzTurboMode,
+                    positionCommand,
+                    historySignature);
                 EngineResultSnapshot? cachedSnapshot = null;
                 bool engineCacheHit = !forceCalculate
                     && _engineResultCache.TryGet(engineCacheKey, out cachedSnapshot);
@@ -2404,18 +2447,50 @@ namespace ChGhost
                 else
                 {
                 var sfStopwatch = System.Diagnostics.Stopwatch.StartNew();
-                if (useMultiPv)
+                bool fetchCandidates = useMultiPv || _isBlitzTurboMode;
+                if (fetchCandidates)
                 {
-                    candidates = await _engine.GetTopMovesAsync(fullFen, moveTimeMs, requestedMultiPv, scanToken);
+                    candidates = await _engine.GetTopMovesAsync(
+                        fullFen,
+                        moveTimeMs,
+                        requestedMultiPv,
+                        scanToken,
+                        positionCommand);
                     pvCount = candidates.Count;
                 }
                 else
                 {
-                    bestMove = await _engine.GetBestMoveAsync(fullFen, moveTimeMs, scanToken);
+                    bestMove = await _engine.GetBestMoveAsync(fullFen, moveTimeMs, scanToken, positionCommand);
                 }
                 sfStopwatch.Stop();
                 if (IsStale() || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
                     return;
+
+                CandidateMove? rawPv1 = candidates.FirstOrDefault(c => c.MultiPvIndex == 1) ?? candidates.FirstOrDefault();
+                if (rawPv1 is not null)
+                {
+                    if (currentPosition is not null)
+                        RecordRawPv1Evaluation(rawPv1, currentPosition.WhiteToMove);
+                    if (!useMultiPv)
+                        bestMove = rawPv1.Uci;
+                }
+
+                bool antiDrawSwitched = false;
+                if (antiDrawActive && currentPosition is not null && candidates.Count > 0)
+                {
+                    AntiDrawDecision antiDraw = AntiDrawMoveSelector.Select(candidates, currentPosition, _gameHistory);
+                    candidates = antiDraw.Candidates;
+                    antiDrawSwitched = antiDraw.Switched;
+                    if (antiDraw.Switched)
+                    {
+                        string logKey = $"{historySignature}|{antiDraw.OriginalUci}|{antiDraw.SelectedUci}";
+                        if (!string.Equals(logKey, _lastAntiDrawLogKey, StringComparison.Ordinal))
+                        {
+                            _logger.Info($"[ANTI-DRAW] original={antiDraw.OriginalUci} selected={antiDraw.SelectedUci} fen={fullFen}");
+                            _lastAntiDrawLogKey = logKey;
+                        }
+                    }
+                }
 
                 if (useMultiPv)
                 {
@@ -2429,11 +2504,11 @@ namespace ChGhost
                             MaxCpLoss: _settings.HumanMaxCpLoss,
                             Temperature: _settings.HumanTemperature,
                             AdvisorMaxGapCp: _settings.AdvisorMaxGapCp,
-                            PacingEnabled: _settings.HumanPacingEnabled,
+                            PacingEnabled: AntiDrawMoveSelector.ShouldEnablePacing(_settings, humanizerActive),
                             MinDelayMs: _isBlitzTurboMode ? _settings.HumanDelayBlitzMinMs : _settings.HumanDelayRapidMinMs,
                             MaxDelayMs: _isBlitzTurboMode ? _settings.HumanDelayBlitzMaxMs : _settings.HumanDelayRapidMaxMs,
                             AdvisorMode: isAdvisorMode,
-                            StrictBestMove: _settings.FullStrength);
+                            StrictBestMove: AntiDrawMoveSelector.ShouldUseStrictBestMove(_settings, humanizerActive, antiDrawSwitched));
                         MoveRecommendation rec = HumanMoveSelector.Select(candidates, stableGrid, humanizerOptions, _rng);
                         bestMove = rec.Primary.Uci;
                         pickIndex = rec.PickIndex;
@@ -2575,6 +2650,15 @@ namespace ChGhost
                     TaskScheduler.Default);
             }
             return task;
+        }
+
+        private void RecordRawPv1Evaluation(CandidateMove rawPv1, bool whiteToMove)
+        {
+            int currentWhiteCp = BlitzMoveTimeCalculator.ToWhitePerspective(rawPv1, whiteToMove);
+            _lastEvaluationSwingCp = _lastRawPv1WhiteCp.HasValue
+                ? Math.Abs(currentWhiteCp - _lastRawPv1WhiteCp.Value)
+                : null;
+            _lastRawPv1WhiteCp = currentWhiteCp;
         }
 
         internal static string BuildFullFen(TrackingUpdate tracking, bool playAsBlack)

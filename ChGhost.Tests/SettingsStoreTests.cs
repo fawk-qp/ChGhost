@@ -24,6 +24,10 @@ public class SettingsStoreTests
         Assert.Equal(2600, settings.TargetElo);
         Assert.Equal("Auto", settings.RecognizerMode);
         Assert.Equal("models/pieces_48x48_tiny.onnx", settings.OnnxModelPath);
+        Assert.True(settings.AntiDrawEnabled);
+        Assert.Equal(3, settings.AntiDrawMultiPv);
+        Assert.Equal(40, settings.MoveOverheadMs);
+        Assert.Equal(string.Empty, settings.SyzygyPath);
     }
 
     [Fact]
@@ -37,6 +41,10 @@ public class SettingsStoreTests
         settings.EngineHashMb = 1024;
         settings.FullStrength = false;
         settings.MoveTimeRapidMs = 900;
+        settings.AntiDrawEnabled = false;
+        settings.AntiDrawMultiPv = 5;
+        settings.MoveOverheadMs = 55;
+        settings.SyzygyPath = "C:/tablebases";
 
         store.Save(settings);
         AppSettings loaded = store.Load();
@@ -45,6 +53,10 @@ public class SettingsStoreTests
         Assert.Equal(1024, loaded.EngineHashMb);
         Assert.False(loaded.FullStrength);
         Assert.Equal(900, loaded.MoveTimeRapidMs);
+        Assert.False(loaded.AntiDrawEnabled);
+        Assert.Equal(5, loaded.AntiDrawMultiPv);
+        Assert.Equal(55, loaded.MoveOverheadMs);
+        Assert.Equal("C:/tablebases", loaded.SyzygyPath);
     }
 
     [Fact]
@@ -89,6 +101,47 @@ public class SettingsStoreTests
         Assert.Equal(50, settings.ScanIntervalBlitzMs);
         Assert.Equal(10_000, settings.ScanIntervalRapidMs);
         Assert.Equal(250, settings.CommandTimeoutMs);
+    }
+
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(7, 6)]
+    public void AntiDrawMultiPvIsClamped(int configured, int expected)
+    {
+        var settings = AppSettings.CreateDefaults();
+        settings.AntiDrawMultiPv = configured;
+
+        settings.Normalize();
+
+        Assert.Equal(expected, settings.AntiDrawMultiPv);
+    }
+
+    [Theory]
+    [InlineData(-1, 0)]
+    [InlineData(1001, 1000)]
+    public void MoveOverheadIsClamped(int configured, int expected)
+    {
+        var settings = AppSettings.CreateDefaults();
+        settings.MoveOverheadMs = configured;
+
+        settings.Normalize();
+
+        Assert.Equal(expected, settings.MoveOverheadMs);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(" ")]
+    [InlineData("C:/tb\u0000bad")]
+    [InlineData("C:/tb\nquit")]
+    public void InvalidSyzygyPathIsNormalizedToEmpty(string? configured)
+    {
+        var settings = AppSettings.CreateDefaults();
+        settings.SyzygyPath = configured!;
+
+        settings.Normalize();
+
+        Assert.Equal(string.Empty, settings.SyzygyPath);
     }
 
     [Theory]

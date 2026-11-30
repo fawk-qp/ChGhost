@@ -88,6 +88,18 @@ public class StockfishEngineTests
             engine.GetTopMovesAsync(invalidFen, 100, 2, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(null, "position fen rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")]
+    [InlineData("position startpos moves e2e4", "position startpos moves e2e4")]
+    [InlineData("position startpos\nisready", "position fen rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")]
+    [InlineData("go movetime 100", "position fen rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")]
+    public void ResolvePositionCommandAcceptsOnlySafePositionCommands(string? supplied, string expected)
+    {
+        const string fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+        Assert.Equal(expected, StockfishEngine.ResolvePositionCommand(fen, supplied));
+    }
+
     [Fact]
     public void OrderCandidatesWithAuthoritativeBestMove_KeepsBestMoveFirstEvenWhenOtherLineHasHigherCp()
     {
@@ -123,15 +135,24 @@ public class StockfishEngineTests
     }
 
     [Theory]
+    [InlineData(180, 3500, 3500)]
+    [InlineData(3000, 3500, 4000)]
+    [InlineData(60_000, 3500, 61_000)]
+    public void SearchTimeoutCoversMoveTimePlusResponseMargin(int moveTimeMs, int commandTimeoutMs, int expected)
+    {
+        Assert.Equal(expected, StockfishEngine.GetSearchTimeoutMs(moveTimeMs, commandTimeoutMs));
+    }
+
+    [Theory]
     [InlineData(1, 1)]
-    [InlineData(4, 3)]
-    [InlineData(12, 11)]
-    [InlineData(20, 12)]
-    public void BuildStartupOptionCommands_FullStrengthEnforcesMaxStrengthOptions(int processorCount, int expectedThreads)
+    [InlineData(4, 2)]
+    [InlineData(12, 6)]
+    [InlineData(20, 10)]
+    public void BuildStartupOptionCommands_FullStrengthUsesConfiguredThreadsCappedByHalfProcessors(int processorCount, int expectedThreads)
     {
         AppSettings settings = AppSettings.CreateDefaults();
         settings.FullStrength = true;
-        settings.EngineThreads = 1;
+        settings.EngineThreads = 12;
         settings.EngineHashMb = 64;
 
         (int threads, int hashMb, IReadOnlyList<string> commands) =
@@ -142,6 +163,7 @@ public class StockfishEngineTests
         Assert.Contains($"setoption name Threads value {expectedThreads}", commands);
         Assert.Contains("setoption name Hash value 256", commands);
         Assert.Contains("setoption name MultiPV value 1", commands);
+        Assert.Contains("setoption name Move Overhead value 40", commands);
         Assert.Contains("setoption name UCI_LimitStrength value false", commands);
         Assert.Contains("setoption name Skill Level value 20", commands);
         Assert.DoesNotContain(commands, c => c.Contains("UCI_Elo", StringComparison.Ordinal));
@@ -165,6 +187,35 @@ public class StockfishEngineTests
         Assert.Contains("setoption name Hash value 64", commands);
         Assert.Contains("setoption name UCI_LimitStrength value true", commands);
         Assert.Contains("setoption name UCI_Elo value 1850", commands);
+    }
+
+    [Fact]
+    public void BuildStartupOptionCommands_AutoThreadsAreCappedByHalfProcessors()
+    {
+        AppSettings settings = AppSettings.CreateDefaults();
+        settings.EngineThreads = 0;
+
+        (int threads, _, IReadOnlyList<string> commands) =
+            StockfishEngine.BuildStartupOptionCommands(settings, processorCount: 16);
+
+        Assert.Equal(8, threads);
+        Assert.Contains("setoption name Threads value 8", commands);
+    }
+
+    [Fact]
+    public void BuildStartupOptionCommands_EmitsSyzygyOnlyForExistingDirectory()
+    {
+        AppSettings settings = AppSettings.CreateDefaults();
+        settings.SyzygyPath = AppContext.BaseDirectory;
+
+        (_, _, IReadOnlyList<string> existingPathCommands) =
+            StockfishEngine.BuildStartupOptionCommands(settings, processorCount: 16);
+        Assert.Contains($"setoption name SyzygyPath value {AppContext.BaseDirectory}", existingPathCommands);
+
+        settings.SyzygyPath = Path.Combine(AppContext.BaseDirectory, Guid.NewGuid().ToString("N"));
+        (_, _, IReadOnlyList<string> missingPathCommands) =
+            StockfishEngine.BuildStartupOptionCommands(settings, processorCount: 16);
+        Assert.DoesNotContain(missingPathCommands, command => command.StartsWith("setoption name SyzygyPath ", StringComparison.Ordinal));
     }
 
     [Fact]
