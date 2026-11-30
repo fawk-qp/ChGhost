@@ -89,14 +89,18 @@ public sealed class StockfishEngine : IChessEngine
         }
     }
 
-    public async Task<string> GetBestMoveAsync(string fen, int moveTimeMs, CancellationToken cancellationToken)
+    public async Task<string> GetBestMoveAsync(
+        string fen,
+        int moveTimeMs,
+        CancellationToken cancellationToken,
+        string? positionCommand = null)
     {
         ValidateFen(fen);
         await _commandLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ThrowIfDisposed();
-            (string bestMove, _) = await SearchAsync(fen, moveTimeMs, multiPv: 1, cancellationToken).ConfigureAwait(false);
+            (string bestMove, _) = await SearchAsync(fen, moveTimeMs, multiPv: 1, positionCommand, cancellationToken).ConfigureAwait(false);
             return bestMove;
         }
         catch (Exception ex) when (IsEngineFailure(ex))
@@ -115,7 +119,8 @@ public sealed class StockfishEngine : IChessEngine
         string fen,
         int moveTimeMs,
         int multiPv,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? positionCommand = null)
     {
         ValidateFen(fen);
         await _commandLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -126,6 +131,7 @@ public sealed class StockfishEngine : IChessEngine
                 fen,
                 moveTimeMs,
                 Math.Clamp(multiPv, 1, 6),
+                positionCommand,
                 cancellationToken).ConfigureAwait(false);
             return candidates;
         }
@@ -283,6 +289,7 @@ public sealed class StockfishEngine : IChessEngine
         string fen,
         int moveTimeMs,
         int multiPv,
+        string? positionCommand,
         CancellationToken cancellationToken)
     {
         _lastUsedUtc = DateTime.UtcNow;
@@ -299,7 +306,7 @@ public sealed class StockfishEngine : IChessEngine
         }
 
         ValidateFen(fen);
-        await WriteCommandAsync($"position fen {fen}", cancellationToken).ConfigureAwait(false);
+        await WriteCommandAsync(ResolvePositionCommand(fen, positionCommand), cancellationToken).ConfigureAwait(false);
 
         var pvCandidates = new Dictionary<int, CandidateMove>();
         bool receivedBestMove = false;
@@ -323,7 +330,8 @@ public sealed class StockfishEngine : IChessEngine
                         {
                             pvCandidates[candidate.MultiPvIndex] = candidate;
                         }
-                    })
+                    },
+                    GetSearchTimeoutMs(moveTimeMs, _settings.CommandTimeoutMs))
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -364,20 +372,23 @@ public sealed class StockfishEngine : IChessEngine
     {
         ArgumentNullException.ThrowIfNull(settings);
 
-        int threads = settings.FullStrength
-            ? Math.Clamp(Math.Max(1, processorCount - 1), 1, 12)
+        int configuredThreads = settings.EngineThreads == 0
+            ? Math.Clamp(Math.Max(1, processorCount - 2), 1, 16)
             : settings.EffectiveEngineThreads;
+        int threads = Math.Min(configuredThreads, Math.Max(1, processorCount / 2));
         int hashMb = settings.FullStrength
             ? Math.Max(settings.EngineHashMb, 256)
             : settings.EngineHashMb;
 
-        var commands = new List<string>(6)
+        var commands = new List<string>(7)
         {
             $"setoption name Threads value {threads}",
             $"setoption name Hash value {hashMb}",
             "setoption name MultiPV value 1",
-            "setoption name Move Overhead value 15"
+            $"setoption name Move Overhead value {settings.MoveOverheadMs}"
         };
+        if (!string.IsNullOrWhiteSpace(settings.SyzygyPath) && Directory.Exists(settings.SyzygyPath))
+            commands.Add($"setoption name SyzygyPath value {settings.SyzygyPath}");
 
         if (settings.FullStrength)
         {
@@ -691,6 +702,50 @@ public sealed class StockfishEngine : IChessEngine
         }
     }
 
+    internal static int GetSearchTimeoutMs(int moveTimeMs, int commandTimeoutMs) =>
+        Math.Max(commandTimeoutMs, moveTimeMs + 1000);
+
+    internal static string ResolvePositionCommand(string fen, string? positionCommand)
+    {
+        ValidateFen(fen);
+        string fallback = $"position fen {fen}";
+        if (string.IsNullOrWhiteSpace(positionCommand)
+            || positionCommand.IndexOfAny(['\r', '\n', '\0']) >= 0)
+            return fallback;
+
+        string[] tokens = positionCommand.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        int nextIndex;
+        if (tokens.Length >= 2 && tokens[0] == "position" && tokens[1] == "startpos")
+        {
+            nextIndex = 2;
+        }
+        else if (tokens.Length >= 8 && tokens[0] == "position" && tokens[1] == "fen")
+        {
+            try
+            {
+                ValidateFen(string.Join(' ', tokens.Skip(2).Take(6)));
+            }
+            catch (ArgumentException)
+            {
+                return fallback;
+            }
+            nextIndex = 8;
+        }
+        else
+        {
+            return fallback;
+        }
+
+        if (tokens.Length == nextIndex)
+            return positionCommand;
+        if (tokens.Length == nextIndex + 1 || tokens[nextIndex] != "moves")
+            return fallback;
+        for (int i = nextIndex + 1; i < tokens.Length; i++)
+            if (!IsValidUciMove(tokens[i]))
+                return fallback;
+        return positionCommand;
+    }
+
     internal static void ValidateFen(string fen)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fen);
@@ -772,18 +827,20 @@ public sealed class StockfishEngine : IChessEngine
     private async Task<string> WaitForLineAsync(
         Func<string, bool> predicate,
         CancellationToken cancellationToken,
-        Action<string>? observe = null)
+        Action<string>? observe = null,
+        int? timeoutMs = null)
     {
         ChannelReader<string> reader = _output?.Reader ?? throw new InvalidOperationException("Stockfish output is unavailable.");
+        int effectiveTimeoutMs = timeoutMs ?? _settings.CommandTimeoutMs;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(_settings.CommandTimeoutMs);
+        timeout.CancelAfter(effectiveTimeoutMs);
         try
         {
             while (true)
             {
                 string line = await reader.ReadAsync(timeout.Token)
                     .AsTask()
-                    .WaitAsync(TimeSpan.FromMilliseconds(_settings.CommandTimeoutMs), cancellationToken)
+                    .WaitAsync(TimeSpan.FromMilliseconds(effectiveTimeoutMs), cancellationToken)
                     .ConfigureAwait(false);
                 observe?.Invoke(line);
                 if (predicate(line))
@@ -792,7 +849,7 @@ public sealed class StockfishEngine : IChessEngine
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new TimeoutException($"Stockfish did not respond within {_settings.CommandTimeoutMs} ms.");
+            throw new TimeoutException($"Stockfish did not respond within {effectiveTimeoutMs} ms.");
         }
         catch (ChannelClosedException ex)
         {

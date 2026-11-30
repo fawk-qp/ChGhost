@@ -86,6 +86,27 @@ public class EngineResultCacheTests
     }
 
     [Fact]
+    public void PositionHistoryAndRepetitionContextInvalidateTheCachedResult()
+    {
+        var cache = new EngineResultCache();
+        var settings = AppSettings.CreateDefaults();
+        var baseline = EngineResultCache.BuildKey(
+            StartFen, 180, true, 3, playAsBlack: false, settings, activeProfile: 1, isBlitzTurboMode: true,
+            positionCommand: "position startpos", historySignature: "generation-1");
+        cache.Store(baseline, CreateSnapshot("e2e4"));
+
+        Assert.True(cache.TryGet(EngineResultCache.BuildKey(
+            StartFen, 180, true, 3, playAsBlack: false, settings, activeProfile: 1, isBlitzTurboMode: true,
+            positionCommand: "position startpos", historySignature: "generation-1"), out _));
+        Assert.False(cache.TryGet(EngineResultCache.BuildKey(
+            StartFen, 180, true, 3, playAsBlack: false, settings, activeProfile: 1, isBlitzTurboMode: true,
+            positionCommand: "position startpos moves e2e4", historySignature: "generation-1"), out _));
+        Assert.False(cache.TryGet(EngineResultCache.BuildKey(
+            StartFen, 180, true, 3, playAsBlack: false, settings, activeProfile: 1, isBlitzTurboMode: true,
+            positionCommand: "position startpos", historySignature: "generation-2"), out _));
+    }
+
+    [Fact]
     public void ExplicitInvalidateClearsTheCachedEntry()
     {
         var cache = new EngineResultCache();

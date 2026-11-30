@@ -6,6 +6,10 @@ public sealed class AppSettings
 {
     public int EngineThreads { get; set; } = 4;
     public int EngineHashMb { get; set; } = 64;
+    public int MoveOverheadMs { get; set; } = 40;
+    public string SyzygyPath { get; set; } = "";
+    public bool AntiDrawEnabled { get; set; } = true;
+    public int AntiDrawMultiPv { get; set; } = 3;
     public int TargetElo { get; set; } = 2600;
     public bool FullStrength { get; set; } = true;
     public int MoveTimeBlitzMs { get; set; } = 180;
@@ -50,6 +54,10 @@ public sealed class AppSettings
     {
         EngineThreads = 4,
         EngineHashMb = 64,
+        MoveOverheadMs = 40,
+        SyzygyPath = "",
+        AntiDrawEnabled = true,
+        AntiDrawMultiPv = 3,
         TargetElo = 2600,
         FullStrength = true,
         MoveTimeBlitzMs = 180,
@@ -83,6 +91,11 @@ public sealed class AppSettings
     {
         EngineThreads = EngineThreads == 0 ? 0 : Math.Clamp(EngineThreads, 1, 16);
         EngineHashMb = Math.Clamp(EngineHashMb, 16, 4096);
+        MoveOverheadMs = Math.Clamp(MoveOverheadMs, 0, 1000);
+        SyzygyPath = string.IsNullOrWhiteSpace(SyzygyPath) || SyzygyPath.IndexOfAny(['\r', '\n', '\0']) >= 0
+            ? ""
+            : SyzygyPath.Trim();
+        AntiDrawMultiPv = Math.Clamp(AntiDrawMultiPv, 1, 6);
         TargetElo = Math.Clamp(TargetElo, 1000, 3200);
         MoveTimeBlitzMs = Math.Clamp(MoveTimeBlitzMs, 10, 60_000);
         MoveTimeRapidMs = Math.Clamp(MoveTimeRapidMs, 10, 60_000);
