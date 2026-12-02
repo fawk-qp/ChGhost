@@ -1,8 +1,24 @@
-# ChGhost v2.4.2
+<p align="center">
+  <img src="./docs/assets/banner.svg" alt="ChGhost v2.4.2 — ONNX Vision Chess Overlay Trainer" width="100%" />
+</p>
 
-ChGhost is a Windows x64 WPF educational chess overlay trainer for local desktop position analysis. It captures the board region, recognizes pieces with ONNX computer vision (or template matching), validates the resulting FEN, and queries Stockfish over UCI.
+<p align="center">
+  <img src="https://img.shields.io/badge/.NET%2010-WPF%20x64-090B10?style=flat-square&labelColor=C026D3&logo=dotnet&logoColor=FFFFFF" alt=".NET 10 WPF x64" />
+  <img src="https://img.shields.io/badge/ONNX%20Runtime-64x64%20%2B%2048x48-090B10?style=flat-square&labelColor=FF2A85&logo=onnx&logoColor=FFFFFF" alt="ONNX Runtime" />
+  <img src="https://img.shields.io/badge/Engine-Stockfish%20UCI-090B10?style=flat-square&labelColor=00F0FF" alt="Stockfish UCI" />
+  <img src="https://img.shields.io/badge/xUnit-377%2F377%20Pass-090B10?style=flat-square&labelColor=34D399" alt="377/377 xUnit Pass" />
+  <img src="https://img.shields.io/badge/Overlay%20UI-Russian%20Preserved-090B10?style=flat-square&labelColor=8B5CF6" alt="Russian Overlay UI Preserved" />
+</p>
+
+<p align="center">
+  <strong>ChGhost v2.4.2</strong> is a Windows x64 WPF educational chess overlay trainer for local desktop position analysis — capturing the board region, recognizing pieces with ONNX computer vision (or template matching), validating the resulting FEN, and querying Stockfish over UCI.
+</p>
 
 > **Language note:** The overlay UI, status messages, and diagnostic prompts intentionally remain in Russian, while this documentation is in English.
+
+<p align="center">
+  <img src="./docs/assets/divider.svg" alt="" width="100%" />
+</p>
 
 ## Features
 
@@ -14,6 +30,10 @@ ChGhost is a Windows x64 WPF educational chess overlay trainer for local desktop
 - **Analysis modes**:
   - **Precision mode** (`MultiPV = 1`, returning `PV #1`): active when advisor arrows, anti-draw, and humanized candidate selection do not require additional lines. With anti-draw enabled (the default), full-strength and blitz searches request at least `AntiDrawMultiPv` lines; the primary remains strict PV1 unless a conservative non-drawing alternative qualifies.
   - **Advisor mode (`Alt+H`)**: works independently of the pre-hint delay (`Alt+T`). With `FullStrength = true` or `Alt+T` off, the primary arrow is strict and non-random; anti-draw may replace a 0-CP or immediate-threefold PV1 only with a legal alternative that preserves the configured safety threshold. Alternative advisor arrows (`ShowAdvisorArrows`) continue to be displayed. With `FullStrength = false` and both `Alt+H` and `Alt+T` on, `HumanMoveSelector` selects within `HumanMaxCpLoss` (`0–300`) and applies the configured pre-hint delay; an actual anti-draw switch is pinned so randomization cannot override it.
+
+<p align="center">
+  <img src="./docs/assets/divider.svg" alt="" width="100%" />
+</p>
 
 ## Hotkey reference
 
@@ -51,6 +71,10 @@ All hotkeys use `Alt` (`MOD_NOREPEAT` for global registration).
 3. **Multi-board setups and manual corner/template tuning (`Alt + P`, `Alt + 1`/`Alt + 2`, `Alt + M`)**
    Use `Alt + P` to keep up to three independent board profiles (`1–3`) for different window sizes or sites. If auto-detection misses a stylized board, mark corners with `Alt + 1` and `Alt + 2` and inspect piece labels with `Alt + D`; if ONNX is unavailable and `Alt + M` enters `Template` mode, run `Alt + 3` on the starting position or patch individual squares with `Alt + 4` + `Alt + F` (`Alt + 5` resets the active profile).
 
+<p align="center">
+  <img src="./docs/assets/divider.svg" alt="" width="100%" />
+</p>
+
 ## Key `settings.json` parameters
 
 | Parameter | Default | Description |
@@ -77,6 +101,10 @@ All hotkeys use `Alt` (`MOD_NOREPEAT` for global registration).
 | `AdvisorArrowOpacity` | `0.82` | Advisor arrow opacity |
 | `HumanPacingEnabled` / `HumanDelay*Ms` | `true` / `120-950` blitz, `400-2600` rapid | Pre-hint delay before displaying hint arrows |
 | `EngineIdleUnloadSeconds` | `90` | Unload Stockfish after idle timeout |
+
+<p align="center">
+  <img src="./docs/assets/divider.svg" alt="" width="100%" />
+</p>
 
 ## Build and test
 
