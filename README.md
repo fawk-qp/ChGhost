@@ -1,6 +1,8 @@
 # ChGhost v2.4.2
 
-ChGhost is a Windows x64 WPF educational chess overlay trainer for position analysis. It captures the board region, recognizes pieces with ONNX computer vision, validates the resulting FEN, and queries Stockfish over UCI. The application UI (overlay, statuses, and messages) is in Russian; this documentation is in English.
+ChGhost is a Windows x64 WPF educational chess overlay trainer for local desktop position analysis. It captures the board region, recognizes pieces with ONNX computer vision (or template matching), validates the resulting FEN, and queries Stockfish over UCI.
+
+> **Language note:** The overlay UI, status messages, and diagnostic prompts intentionally remain in Russian, while this documentation is in English.
 
 ## Features
 
@@ -13,28 +15,41 @@ ChGhost is a Windows x64 WPF educational chess overlay trainer for position anal
   - **Precision mode** (`MultiPV = 1`, returning `PV #1`): active when advisor arrows, anti-draw, and humanized candidate selection do not require additional lines. With anti-draw enabled (the default), full-strength and blitz searches request at least `AntiDrawMultiPv` lines; the primary remains strict PV1 unless a conservative non-drawing alternative qualifies.
   - **Advisor mode (`Alt+H`)**: works independently of the pre-hint delay (`Alt+T`). With `FullStrength = true` or `Alt+T` off, the primary arrow is strict and non-random; anti-draw may replace a 0-CP or immediate-threefold PV1 only with a legal alternative that preserves the configured safety threshold. Alternative advisor arrows (`ShowAdvisorArrows`) continue to be displayed. With `FullStrength = false` and both `Alt+H` and `Alt+T` on, `HumanMoveSelector` selects within `HumanMaxCpLoss` (`0–300`) and applies the configured pre-hint delay; an actual anti-draw switch is pinned so randomization cannot override it.
 
-## Hotkeys
+## Hotkey reference
 
-| Hotkey | Action |
-| --- | --- |
-| `Alt + F` | Auto-detect board on screen (or save template patch in `Template` mode) |
-| `Alt + 1` | Set upper-left board corner |
-| `Alt + 2` | Set lower-right board corner |
-| `Alt + 3` | Async smart start / full position rescan |
-| `Alt + S` | Start / pause continuous analysis |
-| `Alt + R` | Force immediate rescan and move calculation |
-| `Alt + H` | Toggle advisor mode (`StealthHumanize`, independent of `Alt + T`) |
-| `Alt + T` | Toggle pre-hint delay (`HumanPacingEnabled`) |
-| `Alt + D` | Toggle X-Ray piece labels overlay (off by default) |
-| `Alt + M` | Toggle piece recognizer (`ONNX` ↔ `Template`) live |
-| `Alt + C` | Toggle side (White / Black) |
-| `Alt + B` | Toggle Blitz / Rapid timing preset |
-| `Alt + E` | Toggle full strength / `TargetElo` |
-| `Alt + P` | Switch profile (1–3) |
-| `Alt + V` | Hide / show overlay graphics (falls back to `Alt + X` if registration fails) |
-| `Alt + 4` | Select piece class for manual template fix (`Template` mode) |
-| `Alt + 5` | Reset calibration for active profile |
-| `Alt + Q` | Quit (uses `MOD_NOREPEAT`; falls back to `Alt + F4` notice if registration fails) |
+All hotkeys use `Alt` (`MOD_NOREPEAT` for global registration).
+
+| Category | Hotkey | Action / exact behavior |
+| --- | --- | --- |
+| **Board & Calibration** | `Alt + F` | Auto-detect board on screen (or save manual template patch at cursor in `Template` mode) |
+| **Board & Calibration** | `Alt + 1` | Set upper-left board corner (`A8` anchor) at cursor |
+| **Board & Calibration** | `Alt + 2` | Set lower-right board corner (`H1` anchor) at cursor |
+| **Board & Calibration** | `Alt + 3` | Smart start / rescan: auto-detects board if missing/occluded, auto-detects side & starts ONNX analysis, or calibrates `Template` mode |
+| **Board & Calibration** | `Alt + 4` | Cycle piece class (`1/12`–`12/12`) for manual template fix (`Template` mode) |
+| **Board & Calibration** | `Alt + 5` | Reset board corners and calibration for active profile |
+| **Board & Calibration** | `Alt + P` | Cycle profile (`1` → `2` → `3`) with separate saved bounds/calibration |
+| **Analysis & Engine** | `Alt + S` | Start or pause continuous board scanning and engine analysis |
+| **Analysis & Engine** | `Alt + R` | Force immediate full rescan, cache bypass, and move calculation |
+| **Analysis & Engine** | `Alt + C` | Flip board perspective (`White` / `Black`) |
+| **Analysis & Engine** | `Alt + B` | Toggle `Blitz` / `Rapid` timing preset (`Blitz` enables anti-draw by default) |
+| **Analysis & Engine** | `Alt + E` | Toggle `FullStrength` (Skill Level 20) vs `TargetElo` strength limiting |
+| **Analysis & Engine** | `Alt + H` | Toggle advisor mode (`StealthHumanize`, independent of `Alt + T`) |
+| **Analysis & Engine** | `Alt + T` | Toggle pre-hint delay (`HumanPacingEnabled`) without turning off `Alt + H` |
+| **Recognizer & Overlay** | `Alt + M` | Switch `Template` → `ONNX` (keeps healthy `ONNX` protected; falls back to `Template` only if ONNX model is unavailable) |
+| **Recognizer & Overlay** | `Alt + D` | Toggle X-Ray piece labels overlay (off by default) |
+| **Recognizer & Overlay** | `Alt + V` | Hide / show overlay graphics (falls back to `Alt + X` if `Alt + V` registration fails) |
+| **Session** | `Alt + Q` | Quit cleanly (warns to use `Alt + F4` if global hotkey registration fails) |
+
+## Usage scenarios
+
+1. **First-run local position analysis (ONNX auto-detect)**
+   Start `ChGhost.exe` next to `stockfish.exe` with the chess board visible, then press `Alt + F` (or `Alt + 3`) to locate the board and detect White/Black orientation automatically. Press `Alt + S` to toggle continuous updates, `Alt + R` for an immediate cache-bypassed recalculation after manual board adjustments, and `Alt + V` (`Alt + X` fallback) or `Alt + Q` to hide or exit.
+
+2. **Blitz training with anti-draw and advisor arrows (`Alt + B`, `Alt + H`, `Alt + T`)**
+   Keep the default `Blitz` preset (`Alt + B`) so `AntiDrawMoveSelector` evaluates at least `AntiDrawMultiPv` (`3`) lines and avoids `0`-CP draws or immediate threefold repetitions whenever a legal alternative holds `>= +60` CP in winning positions (`>= -35` CP in equal positions). Toggle secondary candidate arrows with `Alt + H`, and toggle pre-hint pacing delay independently with `Alt + T`.
+
+3. **Multi-board setups and manual corner/template tuning (`Alt + P`, `Alt + 1`/`Alt + 2`, `Alt + M`)**
+   Use `Alt + P` to keep up to three independent board profiles (`1–3`) for different window sizes or sites. If auto-detection misses a stylized board, mark corners with `Alt + 1` and `Alt + 2` and inspect piece labels with `Alt + D`; if ONNX is unavailable and `Alt + M` enters `Template` mode, run `Alt + 3` on the starting position or patch individual squares with `Alt + 4` + `Alt + F` (`Alt + 5` resets the active profile).
 
 ## Key `settings.json` parameters
 
