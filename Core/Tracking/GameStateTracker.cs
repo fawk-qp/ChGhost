@@ -42,7 +42,7 @@ public sealed class GameStateTracker
 
     public int RequiredStableFrames => _requiredStableFrames;
     public TimeSpan MinTransitionDwell => _minTransitionDwell;
-    public bool HasPendingTransition => !string.IsNullOrEmpty(_pendingRawFen) && _pendingRawStreak > 0;
+    public bool HasPendingTransition { get; private set; }
 
     public static int GetRequiredStableFrames(bool isBlitzMode) =>
         isBlitzMode ? DefaultRequiredStableFrames : RapidRequiredStableFrames;
@@ -65,9 +65,7 @@ public sealed class GameStateTracker
     public void Reset()
     {
         _confirmedGrid = null;
-        _pendingRawFen = "";
-        _pendingRawStreak = 0;
-        _pendingFirstSeenUtc = default;
+        ResetPendingTransition();
         _lastStableFen = "";
         _lastConfirmedRawFen = "";
         _isWaitingForOpponent = false;
@@ -76,6 +74,7 @@ public sealed class GameStateTracker
 
     public void ResetPendingTransition()
     {
+        HasPendingTransition = false;
         _pendingRawFen = "";
         _pendingRawStreak = 0;
         _pendingFirstSeenUtc = default;
@@ -83,6 +82,7 @@ public sealed class GameStateTracker
 
     internal void PrimeDebouncedFen(string rawFen)
     {
+        HasPendingTransition = true;
         _pendingRawFen = rawFen;
         _pendingRawStreak = _requiredStableFrames + 1;
         _pendingFirstSeenUtc = _timeProvider.GetUtcNow() - _minTransitionDwell;
@@ -100,6 +100,7 @@ public sealed class GameStateTracker
     {
         ArgumentNullException.ThrowIfNull(recognition);
         DateTimeOffset now = _timeProvider.GetUtcNow();
+        HasPendingTransition = true;
 
         if (!forceCalculate)
         {
@@ -139,15 +140,18 @@ public sealed class GameStateTracker
         }
 
         bool isStartingPosition = ChessHistoryTracker.IsStartingPosition(recognition.RawGrid);
-        bool suppressPureArrivals = !forceCalculate
-            && !isStartingPosition
-            && _pendingRawStreak < _requiredStableFrames + 2;
-        bool suppressIncompleteDepartures = !forceCalculate && !isStartingPosition;
+        if (!forceCalculate && !isStartingPosition && _confirmedGrid != null
+            && (HasUnconsumedPromotionPawn(_confirmedGrid, recognition.RawGrid, isWhite: true)
+                || HasUnconsumedPromotionPawn(_confirmedGrid, recognition.RawGrid, isWhite: false)))
+        {
+            return CreateDebouncedUpdate(recognition.RawGrid);
+        }
         var tracked = StabilizeGridWithTracking(
             recognition.RawGrid,
             recognition.ClassScores,
-            suppressPureArrivals: suppressPureArrivals,
-            suppressIncompleteDepartures: suppressIncompleteDepartures);
+            isStartingPosition,
+            forceCalculate,
+            out bool hasDeferredChanges);
         if (tracked.IsIncompleteDeparture)
             return CreateDebouncedUpdate(recognition.RawGrid);
 
@@ -155,7 +159,7 @@ public sealed class GameStateTracker
         if (!forceCalculate
             && _confirmedGrid != null
             && _pendingRawStreak < _requiredStableFrames + 2
-            && !ChessHistoryTracker.IsStartingPosition(stableGrid)
+            && !isStartingPosition
             && HasImpossibleMaterialGrowth(_confirmedGrid, stableGrid))
         {
             return CreateDebouncedUpdate(recognition.RawGrid);
@@ -207,6 +211,10 @@ public sealed class GameStateTracker
 
         if (!forceCalculate && stableFen == _lastStableFen)
         {
+            // A suppressed arrival or reclassification can still settle on a later frame.
+            HasPendingTransition = hasDeferredChanges;
+            if (!HasPendingTransition)
+                _lastConfirmedRawFen = recognition.RawFen;
             ChessHistorySnapshot unchangedHistory = _history.Update(stableGrid);
             return new TrackingUpdate
             {
@@ -268,7 +276,7 @@ public sealed class GameStateTracker
 
         if (!forceCalculate)
         {
-            if (_confirmedGrid != null
+            if (!isStartingPosition && _confirmedGrid != null
                 && (CountPieceTypeGrowth(_confirmedGrid, stableGrid, isWhite: true) >= 2
                     || CountPieceTypeGrowth(_confirmedGrid, stableGrid, isWhite: false) >= 2))
             {
@@ -310,7 +318,9 @@ public sealed class GameStateTracker
             shouldCalculateMove = !waitingForOpponent;
         }
 
-        _lastConfirmedRawFen = recognition.RawFen;
+        if (!hasDeferredChanges)
+            _lastConfirmedRawFen = recognition.RawFen;
+        HasPendingTransition = hasDeferredChanges;
         _lastStableFen = stableFen;
         _confirmedGrid = stableGrid;
         _isWaitingForOpponent = waitingForOpponent;
@@ -372,13 +382,16 @@ public sealed class GameStateTracker
         StabilizeGridWithTracking(
             char[,] rawGrid,
             double[,,] classScores,
-            bool suppressPureArrivals,
-            bool suppressIncompleteDepartures)
+            bool isStartingPosition,
+            bool forceCalculate,
+            out bool hasDeferredChanges)
     {
-        if (_confirmedGrid == null)
+        hasDeferredChanges = false;
+        if (_confirmedGrid == null || isStartingPosition)
             return ((char[,])rawGrid.Clone(), null, null, false);
 
         char[,] stabilized = (char[,])rawGrid.Clone();
+        bool deferCorrections = !forceCalculate && _pendingRawStreak < _requiredStableFrames + 2;
         Square? lockedWK = null;
         Square? lockedBK = null;
         var departed = new List<(int Row, int Col, char Piece)>();
@@ -427,7 +440,11 @@ public sealed class GameStateTracker
                             && newScore >= 0.90
                             && newScore - oldScore >= 0.50;
                         if (!acceptHighConfidenceCorrection)
+                        {
                             stabilized[r, c] = oldPiece;
+                            if (deferCorrections && newPiece is not ('K' or 'k'))
+                                hasDeferredChanges = true;
+                        }
                         if (oldPiece != newPiece)
                             recoloredOccupied.Add((r, c, newPiece, oldPiece));
                     }
@@ -444,19 +461,22 @@ public sealed class GameStateTracker
         {
             var candidate = recoloredOccupied[0];
             arrived.Add((candidate.Row, candidate.Col, candidate.DetectedPiece, candidate.PreviousPiece));
+            hasDeferredChanges = false;
         }
 
         if (departed.Count == 0 && arrived.Count > 0)
         {
             foreach (var item in arrived)
             {
-                if (suppressPureArrivals || item.PreviousPiece != '1')
+                if (deferCorrections || item.PreviousPiece != '1')
                     stabilized[item.Row, item.Col] = item.PreviousPiece;
+                if (deferCorrections && item.PreviousPiece == '1')
+                    hasDeferredChanges = true;
             }
             return (stabilized, lockedWK, lockedBK, false);
         }
 
-        if (suppressIncompleteDepartures && departed.Count > 0 && arrived.Count == 0)
+        if (!forceCalculate && departed.Count > 0 && arrived.Count == 0)
             return (stabilized, lockedWK, lockedBK, true);
 
         if (departed.Count == 1 && arrived.Count == 1)
@@ -481,25 +501,49 @@ public sealed class GameStateTracker
         {
             var kingDeparture = departed.FirstOrDefault(d => char.ToUpper(d.Piece) == 'K');
             var rookDeparture = departed.FirstOrDefault(d => char.ToUpper(d.Piece) == 'R');
-            if (kingDeparture.Piece != '\0' && rookDeparture.Piece != '\0')
+            int homeRow = kingDeparture.Piece == 'K' ? 7 : 0;
+            int kingTo = rookDeparture.Col == 0 ? 2 : 6;
+            int rookTo = rookDeparture.Col == 0 ? 3 : 5;
+            if (kingDeparture.Piece != '\0' && kingDeparture.Row == homeRow && kingDeparture.Col == 4
+                && rookDeparture.Piece == (kingDeparture.Piece == 'K' ? 'R' : 'r')
+                && rookDeparture.Row == homeRow && rookDeparture.Col is 0 or 7
+                && arrived.All(a => a.Row == homeRow && a.PreviousPiece == '1'
+                    && char.IsUpper(a.DetectedPiece) == char.IsUpper(kingDeparture.Piece)
+                    && (a.Col == kingTo || a.Col == rookTo)))
             {
-                foreach (var item in arrived)
-                {
-                    if (item.Col == 2 || item.Col == 6)
-                    {
-                        stabilized[item.Row, item.Col] = kingDeparture.Piece;
-                        if (kingDeparture.Piece == 'K') lockedWK = new Square(item.Row, item.Col);
-                        if (kingDeparture.Piece == 'k') lockedBK = new Square(item.Row, item.Col);
-                    }
-                    else if (item.Col == 3 || item.Col == 5)
-                    {
-                        stabilized[item.Row, item.Col] = rookDeparture.Piece;
-                    }
-                }
+                stabilized[homeRow, kingTo] = kingDeparture.Piece;
+                stabilized[homeRow, rookTo] = rookDeparture.Piece;
+                if (kingDeparture.Piece == 'K') lockedWK = new Square(homeRow, kingTo);
+                else lockedBK = new Square(homeRow, kingTo);
             }
         }
 
         return (stabilized, lockedWK, lockedBK, false);
+    }
+
+    private static bool HasUnconsumedPromotionPawn(char[,] previous, char[,] candidate, bool isWhite)
+    {
+        int lastRank = isWhite ? 0 : 7;
+        int pawnRank = isWhite ? 1 : 6;
+        char pawn = isWhite ? 'P' : 'p';
+        for (int file = 0; file < 8; file++)
+        {
+            if (previous[pawnRank, file] != pawn || candidate[pawnRank, file] != pawn)
+                continue;
+
+            for (int target = Math.Max(0, file - 1); target <= Math.Min(7, file + 1); target++)
+            {
+                char piece = candidate[lastRank, target];
+                if (piece == previous[lastRank, target] || !(isWhite ? "QRBN" : "qrbn").Contains(piece))
+                    continue;
+
+                // A legal promotion can never add material without consuming a pawn.
+                if (CountPiece(candidate, pawn) >= CountPiece(previous, pawn)
+                    && CountPiece(candidate, piece) > CountPiece(previous, piece))
+                    return true;
+            }
+        }
+        return false;
     }
 
     private static bool HasImpossibleMaterialGrowth(char[,] previousGrid, char[,] candidateGrid) =>

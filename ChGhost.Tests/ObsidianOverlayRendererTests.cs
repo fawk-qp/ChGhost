@@ -31,7 +31,53 @@ public class ObsidianOverlayRendererTests
         Assert.Equal(vertices[1].Y, vertices[5].Y, precision: 6);
         Assert.Equal(vertices[2].Y, vertices[4].Y, precision: 6);
         Assert.Equal(195.4, vertices[0].Y, precision: 6);
+        Assert.Equal(5.576, baseWidth, precision: 6);
+        Assert.Equal(8.528, neckWidth, precision: 6);
+        Assert.Equal(23.124, wingWidth, precision: 6);
+        Assert.Equal(119.27, vertices[2].Y, precision: 6);
         Assert.Empty(ObsidianOverlayRenderer.BuildTaperedChevronVertices(50, 50, 50, 50, 8.0));
+    }
+
+    [Theory]
+    [InlineData(0.001)]
+    [InlineData(1.0)]
+    [InlineData(120.0 / 8)]
+    [InlineData(20.0)]
+    public void BuildTaperedChevronVertices_ScalesShortPreviewToAvailableLength(double length)
+    {
+        var preview = ObsidianOverlayRenderer.GetArrowStyle(ObsidianArrowRole.StreamingPreview);
+        Point[] vertices = ObsidianOverlayRenderer.BuildTaperedChevronVertices(
+            0, 0, length, 0, preview.ShaftThickness, preview.StartRingRadius - 0.4);
+
+        Assert.Equal(7, vertices.Length);
+        Assert.Equal(new Point(length, 0), vertices[3]);
+        Assert.All(vertices, vertex =>
+        {
+            Assert.InRange(vertex.X, 0, length);
+            Assert.InRange(Math.Abs(vertex.Y), 0, length / 2);
+        });
+        Assert.True(vertices[0].X < vertices[2].X && vertices[2].X < vertices[1].X);
+        Assert.True(vertices[1].X < length);
+        Assert.True(0 < vertices[0].Y && vertices[0].Y < vertices[1].Y);
+        Assert.True(vertices[1].Y < vertices[2].Y);
+        for (int i = 0; i < 3; i++)
+            Assert.Equal(new Point(vertices[i].X, -vertices[i].Y), vertices[6 - i]);
+    }
+
+    [Fact]
+    public void OneSquareFinalArrowFitsOn120PixelBoard()
+    {
+        const double cell = 120.0 / 8;
+        var final = ObsidianOverlayRenderer.GetArrowStyle(ObsidianArrowRole.FinalPrimary);
+        Point[] arrow = ObsidianOverlayRenderer.BuildTaperedChevronVertices(
+            cell / 2, cell / 2, cell / 2, 1.5 * cell, final.ShaftThickness, final.StartRingRadius);
+        Assert.Equal(7, arrow.Length);
+        Assert.Equal(new Point(cell / 2, 1.5 * cell), arrow[3]);
+        Assert.All(arrow, point =>
+        {
+            Assert.InRange(point.X, 0, cell);
+            Assert.InRange(point.Y, cell / 2, 1.5 * cell);
+        });
     }
 
     [Fact]
@@ -46,6 +92,9 @@ public class ObsidianOverlayRendererTests
         Assert.True(finalPrimary.Fill.IsFrozen);
         Assert.True(finalPrimary.Outline.IsFrozen);
         Assert.True(finalPrimary.StartMarkerInner.IsFrozen);
+        Assert.True(preview.Fill.IsFrozen);
+        Assert.True(preview.Outline.IsFrozen);
+        Assert.True(preview.StartMarkerInner.IsFrozen);
         Assert.True(ObsidianOverlayRenderer.PreviewDashArray.IsFrozen);
         Assert.True(ObsidianOverlayRenderer.CalibrationGridBrush.IsFrozen);
 

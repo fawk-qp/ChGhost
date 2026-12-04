@@ -1,5 +1,7 @@
 using ChGhost.Core.Models;
 using ChGhost.Core.Tracking;
+using ChGhost.Core.Vision;
+using System.Drawing;
 
 namespace ChGhost.Tests;
 
@@ -77,8 +79,8 @@ public class GameStateTrackerTests
         Assert.Equal(initialRights, initialUpdate.CastlingRights);
 
         char[,] castled = longCastle
-            ? Board((7, 2, 'K'), (7, 3, 'R'), (7, 7, 'R'), (0, 4, 'k'), (0, 0, 'r'), (0, 7, 'r'))
-            : Board((7, 6, 'K'), (7, 5, 'R'), (7, 0, 'R'), (0, 4, 'k'), (0, 0, 'r'), (0, 7, 'r'));
+            ? Board((7, 2, 'R'), (7, 3, 'K'), (7, 7, 'R'), (0, 4, 'k'), (0, 0, 'r'), (0, 7, 'r'))
+            : Board((7, 6, 'R'), (7, 5, 'K'), (7, 0, 'R'), (0, 4, 'k'), (0, 0, 'r'), (0, 7, 'r'));
         TrackingUpdate update = tracker.Update(Recognize(castled), forceCalculate: true, playAsBlack: false);
 
         Assert.Equal('K', update.Grid[7, kingColumn]);
@@ -86,6 +88,126 @@ public class GameStateTrackerTests
         Assert.Equal(resultingRights, update.CastlingRights);
         string fullFen = $"{update.StableFen} w {update.CastlingRights} - 0 1";
         Assert.EndsWith($" w {resultingRights} - 0 1", fullFen);
+    }
+
+    [Fact]
+    public void CastlingRepairDoesNotRepaintOpposingArrivals()
+    {
+        var clock = new TestTimeProvider(DateTimeOffset.UnixEpoch);
+        var tracker = new GameStateTracker(clock);
+        tracker.Update(Recognize(Board((7, 4, 'K'), (7, 7, 'R'), (0, 4, 'k'))), true, false);
+        char[,] oppositeArrival = Board((7, 6, 'K'), (7, 5, 'r'), (0, 4, 'k'));
+        TrackingUpdate update = ConfirmAfterDwell(tracker, clock, oppositeArrival, false, frames: 6);
+        Assert.Equal('r', update.Grid[7, 5]);
+    }
+
+    [Fact]
+    public void KingMoveAndOpposingRookReplyOnCastlingFilesPreserveBothMoves()
+    {
+        var clock = new TestTimeProvider(DateTimeOffset.UnixEpoch);
+        var tracker = new GameStateTracker(clock);
+        var history = new GameHistorySession();
+        char[,] initial = Board((6, 4, 'K'), (1, 0, 'r'), (0, 7, 'k'));
+        TrackingUpdate first = tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: false);
+        history.Update(MainWindow.BuildFullFen(first, playAsBlack: false));
+        int generation = history.Generation;
+
+        char[,] reply = MovePiece(MovePiece(initial, 6, 4, 5, 5), 1, 0, 1, 2);
+        TrackingUpdate update = ConfirmAfterDwell(tracker, clock, reply, playAsBlack: false);
+        Assert.Equal(GameStateTracker.GridToFen(reply), update.StableFen);
+        Assert.True(update.IsValid);
+        Assert.False(update.IsIllegalPosition);
+        history.Update(MainWindow.BuildFullFen(update, playAsBlack: false));
+        Assert.Equal(new[] { "e2f3", "a7c7" }, history.Moves);
+        Assert.Equal(generation, history.Generation);
+    }
+
+    [Fact]
+    public void ExactStartAfterAnEndgameResetsHistoryAndRestoresCastlingRights()
+    {
+        var clock = new TestTimeProvider(DateTimeOffset.UnixEpoch);
+        var tracker = new GameStateTracker(clock);
+        var history = new GameHistorySession();
+        char[,] endgame = Board((7, 6, 'K'), (0, 6, 'k'), (2, 0, 'P'));
+        TrackingUpdate first = tracker.Update(Recognize(endgame), forceCalculate: true, playAsBlack: true);
+        history.Update(MainWindow.BuildFullFen(first, playAsBlack: true));
+        int generation = history.Generation;
+
+        TrackingUpdate restart = ConfirmAfterDwell(tracker, clock, StartBoard(), playAsBlack: true);
+        Assert.True(restart.IsValid);
+        Assert.False(restart.IsIllegalPosition);
+        Assert.True(restart.IsWaitingForOpponent);
+        Assert.Equal(ChGhost.Core.Chess.ChessPosition.StandardStartFen, MainWindow.BuildFullFen(restart, playAsBlack: true));
+        history.Update(MainWindow.BuildFullFen(restart, playAsBlack: true));
+        Assert.Equal(generation + 1, history.Generation);
+        Assert.True(history.IsRootedAtStandardStart);
+        Assert.Empty(history.Moves);
+
+        char[,] e4 = MovePiece(StartBoard(), 6, 4, 4, 4);
+        TrackingUpdate next = ConfirmAfterDwell(tracker, clock, e4, playAsBlack: true);
+        Assert.True(next.ShouldCalculateMove);
+        history.Update(MainWindow.BuildFullFen(next, playAsBlack: true));
+        Assert.Equal(new[] { "e2e4" }, history.Moves);
+    }
+
+    [Fact]
+    public void StaticSkipResumesAfterConfirmationButKeepsSamplingSuppressedArrivals()
+    {
+        var tracker = new GameStateTracker();
+        var detector = new BoardFrameChangeDetector();
+        using var bitmap = new Bitmap(128, 128);
+        BoardFrameCheckOutcome Inspect() =>
+            detector.Inspect(bitmap, playAsBlack: false, tracker.HasPendingTransition, forceRecognize: false).Outcome;
+        var kings = Recognize(Board((7, 4, 'K'), (0, 4, 'k')));
+        Assert.Equal(BoardFrameCheckOutcome.RunRecognizer, Inspect());
+        tracker.Update(kings, forceCalculate: true, playAsBlack: false);
+        detector.CommitConfirmedFrame(kings, boardVisible: true);
+        Assert.Equal(BoardFrameCheckOutcome.SkipStaticConfirmed, Inspect());
+
+        using (Graphics graphics = Graphics.FromImage(bitmap))
+            graphics.Clear(Color.White);
+        var completed = Recognize(Board((7, 4, 'K'), (0, 4, 'k'), (7, 0, 'R')));
+        Assert.Equal(BoardFrameCheckOutcome.RunRecognizer, Inspect());
+        Assert.True(tracker.Update(completed, forceCalculate: false, playAsBlack: false).IsDebounced);
+        detector.CommitPendingFrame(completed, boardVisible: true);
+        Assert.Equal(BoardFrameCheckOutcome.ReusePending, Inspect());
+        Assert.True(tracker.Update(completed, forceCalculate: false, playAsBlack: false).IsDebounced);
+        detector.ResetPending();
+        for (int frame = 3; frame <= 4; frame++)
+        {
+            Assert.Equal(BoardFrameCheckOutcome.RunRecognizer, Inspect());
+            Assert.True(tracker.Update(completed, forceCalculate: false, playAsBlack: false).IsUnchanged);
+            detector.CommitConfirmedFrame(completed, boardVisible: true);
+        }
+        Assert.Equal(BoardFrameCheckOutcome.RunRecognizer, Inspect());
+        TrackingUpdate settled = tracker.Update(completed, forceCalculate: false, playAsBlack: false);
+        Assert.Equal('R', settled.Grid[7, 0]);
+        detector.CommitConfirmedFrame(completed, boardVisible: true);
+        Assert.Equal(BoardFrameCheckOutcome.SkipStaticConfirmed, Inspect());
+        Assert.True(tracker.Update(completed, forceCalculate: false, playAsBlack: false).IsUnchanged);
+        Assert.Equal(BoardFrameCheckOutcome.SkipStaticConfirmed, Inspect());
+    }
+
+    [Fact]
+    public void ConfirmedMoveWithSuppressedSameColorCorrectionKeepsSamplingUntilCorrectionSettles()
+    {
+        var clock = new TestTimeProvider(DateTimeOffset.UnixEpoch);
+        var tracker = new GameStateTracker(clock);
+        char[,] initial = Board((7, 6, 'K'), (0, 6, 'k'), (5, 0, 'R'), (1, 4, 'p'));
+        tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: false);
+        char[,] corrected = MovePiece(initial, 1, 4, 3, 4);
+        corrected[5, 0] = 'P';
+
+        TrackingUpdate move = ConfirmAfterDwell(tracker, clock, corrected, playAsBlack: false);
+        Assert.True(move.ShouldCalculateMove);
+        Assert.Equal('R', move.Grid[5, 0]);
+        Assert.True(tracker.HasPendingTransition);
+        TrackingUpdate fourth = tracker.Update(Recognize(corrected), false, false);
+        Assert.True(fourth.IsUnchanged);
+        Assert.True(tracker.HasPendingTransition);
+        TrackingUpdate fifth = tracker.Update(Recognize(corrected), false, false);
+        Assert.Equal('P', fifth.Grid[5, 0]);
+        Assert.False(tracker.HasPendingTransition);
     }
 
     [Fact]
@@ -950,10 +1072,12 @@ public class GameStateTrackerTests
         modalRecognition.ClassScores[1, 4, (int)PieceClass.WhiteKing] = 0.35;
         modalRecognition.ClassScores[0, 4, (int)PieceClass.WhiteKing] = 0.25;
 
-        for (int i = 0; i < 3; i++)
+        for (int frame = 1; frame <= tracker.RequiredStableFrames + 2; frame++)
         {
             clock.Advance(TimeSpan.FromMilliseconds(40));
             TrackingUpdate modalUpdate = tracker.Update(modalRecognition, forceCalculate: false, playAsBlack: false);
+            if (frame == tracker.RequiredStableFrames + 2)
+                Assert.False(modalUpdate.IsDebounced);
             if (!modalUpdate.IsDebounced)
             {
                 // Must NOT fabricate a phantom White King on R/P/Q/N when king disappeared during modal.
@@ -961,6 +1085,7 @@ public class GameStateTrackerTests
                 Assert.Equal(0, modalUpdate.WhiteKings);
                 Assert.Equal(1, modalUpdate.BlackKings);
             }
+            Assert.False(modalUpdate.ShouldCalculateMove);
         }
 
         // Modal closes after player picks Queen on e8; king on e6 is visible again.
@@ -979,6 +1104,35 @@ public class GameStateTrackerTests
         Assert.Equal(historyGenBeforeModal, history.Generation);
         Assert.Contains("e7e8q", history.Moves);
         Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry(history.BuildPositionCommand(promotedFen)));
+    }
+
+    [Fact]
+    public void PartialPromotionPickerCannotCommitAnExtraQueenBesideAnUnconsumedPawn()
+    {
+        var clock = new TestTimeProvider(DateTimeOffset.UnixEpoch);
+        var tracker = new GameStateTracker(clock);
+        var history = new GameHistorySession();
+        char[,] initial = Board((7, 6, 'K'), (1, 0, 'P'), (1, 7, 'k'));
+        TrackingUpdate first = tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: false);
+        history.Update(MainWindow.BuildFullFen(first, playAsBlack: false));
+        int generation = history.Generation;
+        char[,] picker = (char[,])initial.Clone();
+        picker[0, 0] = 'Q';
+        for (int frame = 1; frame <= tracker.RequiredStableFrames + 4; frame++)
+        {
+            TrackingUpdate update = tracker.Update(Recognize(picker), forceCalculate: false, playAsBlack: false);
+            Assert.True(update.IsDebounced || update.IsIllegalPosition || update.IsUnchanged);
+            Assert.True(tracker.HasPendingTransition);
+        }
+
+        char[,] promoted = MovePiece(initial, 1, 0, 0, 0);
+        promoted[0, 0] = 'N';
+        TrackingUpdate selected = ConfirmAfterDwell(tracker, clock, promoted, playAsBlack: false);
+        Assert.True(selected.IsValid);
+        Assert.False(selected.IsIllegalPosition);
+        history.Update(MainWindow.BuildFullFen(selected, playAsBlack: false));
+        Assert.Equal(generation, history.Generation);
+        Assert.Equal(new[] { "a7a8n" }, history.Moves);
     }
 
     [Fact]

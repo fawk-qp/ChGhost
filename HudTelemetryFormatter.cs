@@ -64,6 +64,7 @@ namespace ChGhost
             {
                 "hit" => (PonderTelemetryKind.Hit, "HIT"),
                 "adopt" => (PonderTelemetryKind.Adopt, "ADOPT"),
+                "cache" => (PonderTelemetryKind.Off, "—"),
                 "miss" or "miss_unstarted" or "miss_key" or "miss_wrong_move" => (PonderTelemetryKind.Miss, "MISS"),
                 _ => (PonderTelemetryKind.Off, "OFF")
             };

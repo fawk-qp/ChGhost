@@ -369,14 +369,48 @@ namespace ChGhost
             && !string.IsNullOrEmpty(lastStableFullFen)
             && !needsMoveRecalculation;
 
-        internal static bool ShouldRecalculateUnchangedPosition(
+        internal enum UnchangedFrameAction { KeepDisplay, Recalculate, RestoreWaitingStatus }
+
+        internal static UnchangedFrameAction ResolveUnchangedFrame(
             bool recoveryJustCompleted,
             bool needsMoveRecalculation,
             bool isWaitingForOpponent,
-            string? lastBestMove) =>
-            (recoveryJustCompleted || needsMoveRecalculation)
-            && !isWaitingForOpponent
-            && string.IsNullOrEmpty(lastBestMove);
+            string? lastBestMove)
+        {
+            if (!recoveryJustCompleted && !needsMoveRecalculation)
+                return UnchangedFrameAction.KeepDisplay;
+            if (isWaitingForOpponent)
+                return UnchangedFrameAction.RestoreWaitingStatus;
+            return string.IsNullOrEmpty(lastBestMove)
+                ? UnchangedFrameAction.Recalculate
+                : UnchangedFrameAction.KeepDisplay;
+        }
+
+        internal static bool IsInvalidKingFrame(TrackingUpdate tracking, bool rawKingsValid) =>
+            tracking.IsDebounced ? !rawKingsValid : !tracking.IsValid;
+
+        internal static void InvalidateDisplayedPosition(
+            BoardFrameChangeDetector detector, ref bool needsMoveRecalculation, Action clearDisplayedHint)
+        {
+            detector.ResetConfirmed();
+            needsMoveRecalculation = true;
+            clearDisplayedHint();
+        }
+
+        internal static void AcceptDisplayedPosition(string fullFen, ref string? lastStableFullFen, Action discardHint)
+        {
+            if (lastStableFullFen != null && !string.Equals(lastStableFullFen, fullFen, StringComparison.Ordinal))
+                discardHint();
+            lastStableFullFen = fullFen;
+        }
+
+        internal static void HandleSearchFailure(BoardFrameChangeDetector detector, bool enginePresent, ref bool needsMoveRecalculation)
+        {
+            if (!enginePresent)
+                needsMoveRecalculation = false;
+            else if (needsMoveRecalculation)
+                detector.ResetConfirmed();
+        }
 
         internal static bool ShouldReplayCachedPacingDelay(
             bool recoveryJustCompleted,
@@ -1208,6 +1242,14 @@ namespace ChGhost
         {
             ClearDisplayedHintState();
             ClearGraphics();
+        }
+
+        private void DiscardPreviousPositionHint()
+        {
+            if (string.IsNullOrEmpty(_lastBestMove) && string.IsNullOrEmpty(_streamingPreviewMove))
+                return;
+            ClearDisplayedHintAndOverlay();
+            UpdateUI("Позиция изменилась.");
         }
 
         internal static void ClearHintFields(
@@ -2450,8 +2492,7 @@ namespace ChGhost
                         _logger.Warn($"[VISION] Low ONNX confidence: mean={recognition.MeanConfidence:F3}, min={recognition.MinConfidence:F3} (< {ScanStabilityGuard.DefaultMinConfidenceThreshold:F2}); skipping frame.");
                         if (confDecision.ShowStyleWarning && !grace.ShouldSuppressError)
                         {
-                            _frameChangeDetector.ResetConfirmed();
-                            ClearDisplayedHintAndOverlay();
+                            InvalidateDisplayedPosition(_frameChangeDetector, ref _needsMoveRecalculation, ClearDisplayedHintAndOverlay);
                             UpdateUI(IsOnnxModelFileAvailable()
                                 ? "Низкая уверенность ONNX · проверьте доску и перекрытия"
                                 : "Незнакомый стиль фигур · Alt+M шаблоны");
@@ -2510,28 +2551,24 @@ namespace ChGhost
                 scanToken.ThrowIfCancellationRequested();
                 if (IsStale()) return;
                 TrackingUpdate tracking = _gameStateTracker.Update(recognition, forceCalculate, playAsBlackSnap);
-                if (tracking.IsDebounced)
-                {
-                    if (frameOutcome == BoardFrameCheckOutcome.RunRecognizer && hasValidKings)
-                        _frameChangeDetector.CommitPendingFrame(recognition, _lastBoardVisible);
-                    else
-                        _frameChangeDetector.ResetPending();
-                    await MaybeUnloadIdleEngineAsync();
-                    return;
-                }
-
-                bool shouldLogInvalidKingCount = ShouldLogInvalidKingCount(
-                    tracking.WhiteKings,
-                    tracking.BlackKings,
-                    ref _lastInvalidKingCount);
-                if (!tracking.IsValid)
+                bool shouldLogInvalidKingCount = !tracking.IsDebounced && ShouldLogInvalidKingCount(
+                    tracking.WhiteKings, tracking.BlackKings, ref _lastInvalidKingCount);
+                if (IsInvalidKingFrame(tracking, hasValidKings))
                 {
                     if (shouldLogInvalidKingCount)
                         _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
                     await HandleInvalidPositionFrameAsync(
                         "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.",
-                        useCustomStatus: false,
-                        bypassGrace: forceCalculate);
+                        useCustomStatus: false, bypassGrace: forceCalculate);
+                    return;
+                }
+                if (tracking.IsDebounced)
+                {
+                    if (frameOutcome == BoardFrameCheckOutcome.RunRecognizer)
+                        _frameChangeDetector.CommitPendingFrame(recognition, _lastBoardVisible);
+                    else
+                        _frameChangeDetector.ResetPending();
+                    await MaybeUnloadIdleEngineAsync();
                     return;
                 }
 
@@ -2550,32 +2587,16 @@ namespace ChGhost
                     return;
                 }
 
+                bool recalculateUnchanged = false;
                 if (tracking.IsUnchanged)
                 {
-                    if (ShouldRecalculateUnchangedPosition(
-                            recoveryDecision.RecoveryJustCompleted,
-                            _needsMoveRecalculation,
-                            tracking.IsWaitingForOpponent,
-                            _lastBestMove))
-                    {
-                        tracking = _gameStateTracker.Update(recognition, forceCalculate: true, playAsBlackSnap);
-                        shouldLogInvalidKingCount = ShouldLogInvalidKingCount(
-                            tracking.WhiteKings,
-                            tracking.BlackKings,
-                            ref _lastInvalidKingCount);
-                        if (!tracking.IsValid)
-                        {
-                            if (shouldLogInvalidKingCount)
-                                _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
-                            await HandleInvalidPositionFrameAsync(
-                                "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.",
-                                useCustomStatus: false,
-                                bypassGrace: forceCalculate);
-                            return;
-                        }
-                        fullFen = BuildFullFen(tracking, playAsBlackSnap);
-                    }
-                    else
+                    UnchangedFrameAction unchangedAction = ResolveUnchangedFrame(
+                        recoveryDecision.RecoveryJustCompleted,
+                        _needsMoveRecalculation,
+                        tracking.IsWaitingForOpponent,
+                        _lastBestMove);
+                    recalculateUnchanged = unchangedAction == UnchangedFrameAction.Recalculate;
+                    if (!recalculateUnchanged)
                     {
                         if (!HasValidKingCount(tracking.Grid))
                         {
@@ -2592,9 +2613,12 @@ namespace ChGhost
                         _lastStableFullFen = fullFen;
                         if (frameOutcome == BoardFrameCheckOutcome.RunRecognizer)
                             _frameChangeDetector.CommitConfirmedFrame(recognition, _lastBoardVisible);
-                        await MaybeUnloadIdleEngineAsync();
-                        if (recoveryDecision.RecoveryJustCompleted && tracking.IsWaitingForOpponent)
+                        if (unchangedAction == UnchangedFrameAction.RestoreWaitingStatus)
+                        {
+                            _needsMoveRecalculation = false;
                             UpdateUI("Ожидание хода соперника…");
+                        }
+                        await MaybeUnloadIdleEngineAsync();
                         RedrawOverlayIfNeeded(fullFen);
                         return;
                     }
@@ -2630,7 +2654,7 @@ namespace ChGhost
 
                 _currentGrid = stableGrid;
                 _debugInfo = "";
-                _lastStableFullFen = fullFen;
+                AcceptDisplayedPosition(fullFen, ref _lastStableFullFen, DiscardPreviousPositionHint);
 
                 if (tracking.IsWaitingForOpponent)
                 {
@@ -2644,7 +2668,7 @@ namespace ChGhost
                     return;
                 }
 
-                if (!tracking.ShouldCalculateMove)
+                if (!tracking.ShouldCalculateMove && !recalculateUnchanged)
                 {
                     _needsMoveRecalculation = false;
                     _frameChangeDetector.CommitConfirmedFrame(recognition, _lastBoardVisible);
@@ -2725,7 +2749,7 @@ namespace ChGhost
                     pickIndex = cachedSnapshot.PickIndex;
                     telemetrySearchMs = 0;
                     telemetryDepth = candidates.FirstOrDefault()?.Depth ?? 0;
-                    telemetryPonder = _settings.PonderEnabled ? "hit" : "off";
+                    telemetryPonder = "cache";
                     foreach (string alt in cachedSnapshot.AdvisorMoves)
                         _advisorMoves.Add(alt);
                     _logger.Info($"[CACHE] Reusing Stockfish result (pv={pvCount}, pick=#{pickIndex}) for unchanged position fen={fullFen}.");
@@ -3075,10 +3099,7 @@ namespace ChGhost
             catch (Exception ex)
             {
                 bool enginePresent = File.Exists(_enginePath);
-                if (!enginePresent)
-                    _needsMoveRecalculation = false;
-                else if (_needsMoveRecalculation)
-                    _frameChangeDetector.ResetConfirmed();
+                HandleSearchFailure(_frameChangeDetector, enginePresent, ref _needsMoveRecalculation);
 
                 _logger.Error($"Board scan or Stockfish operation failed. fen={_activeFen ?? "-"}", ex);
                 _debugInfo = enginePresent
@@ -3116,11 +3137,10 @@ namespace ChGhost
                 return;
             }
 
-            _frameChangeDetector.ResetConfirmed();
             if (resetTrackerOnBypass && bypassGrace)
                 _gameStateTracker.Reset();
             _debugInfo = debugMessage;
-            ClearDisplayedHintAndOverlay();
+            InvalidateDisplayedPosition(_frameChangeDetector, ref _needsMoveRecalculation, ClearDisplayedHintAndOverlay);
             await MaybeUnloadIdleEngineAsync();
             UpdateUI(useCustomStatus ? _debugInfo : null);
         }

@@ -50,6 +50,7 @@ public class HudTelemetryFormatterTests
     [InlineData("miss_key", true, "Miss", "MISS")]
     [InlineData("miss_wrong_move", true, "Miss", "MISS")]
     [InlineData("off", true, "Off", "OFF")]
+    [InlineData("cache", true, "Off", "—")]
     [InlineData("hit", false, "Off", "OFF")]
     [InlineData(null, false, "Off", "OFF")]
     public void FormatPonderStatus_MapsEngineTelemetryToBadge(

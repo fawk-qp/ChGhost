@@ -135,9 +135,8 @@ public sealed class BoardFrameChangeDetectorTests
         Assert.False(MainWindow.ShouldSkipStaticConfirmedFrame(BoardFrameCheckOutcome.SkipStaticConfirmed, "fen", needsMoveRecalculation: true));
         Assert.True(MainWindow.ShouldSkipStaticConfirmedFrame(BoardFrameCheckOutcome.SkipStaticConfirmed, "fen", needsMoveRecalculation: false));
 
-        Assert.True(MainWindow.ShouldRecalculateUnchangedPosition(recoveryJustCompleted: false, needsMoveRecalculation: true, isWaitingForOpponent: false, lastBestMove: ""));
-        Assert.False(MainWindow.ShouldRecalculateUnchangedPosition(recoveryJustCompleted: false, needsMoveRecalculation: true, isWaitingForOpponent: false, lastBestMove: "e2e4"));
-        Assert.False(MainWindow.ShouldRecalculateUnchangedPosition(recoveryJustCompleted: false, needsMoveRecalculation: true, isWaitingForOpponent: true, lastBestMove: ""));
+        Assert.Equal(MainWindow.UnchangedFrameAction.Recalculate, MainWindow.ResolveUnchangedFrame(false, true, false, ""));
+        Assert.Equal(MainWindow.UnchangedFrameAction.KeepDisplay, MainWindow.ResolveUnchangedFrame(false, true, false, "e2e4"));
     }
 
     [Fact]

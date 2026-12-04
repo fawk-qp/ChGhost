@@ -142,11 +142,15 @@ namespace ChGhost
             double sy = y1 + uy * clampedOffset;
             double remainingLen = len - clampedOffset;
 
-            double halfShaftStart = thickness * 0.34;
-            double halfShaftEnd = thickness * 0.52;
-            double headLen = Math.Clamp(thickness * 2.35, 10.5, remainingLen * 0.52);
+            const double normalMinHeadLen = 10.5;
+            double maxHeadLen = remainingLen * 0.52;
+            double headLen = Math.Min(Math.Max(thickness * 2.35, normalMinHeadLen), maxHeadLen);
+            // Below the normal minimum, shrink the shaft and wing margin along with the head.
+            double widthScale = Math.Min(1.0, headLen / normalMinHeadLen);
+            double halfShaftStart = thickness * 0.34 * widthScale;
+            double halfShaftEnd = thickness * 0.52 * widthScale;
             double notchDepth = headLen * 0.24;
-            double halfWing = Math.Max(halfShaftEnd + 3.0, headLen * 0.60);
+            double halfWing = Math.Max(halfShaftEnd + 3.0 * widthScale, headLen * 0.60);
 
             double wingX = x2 - ux * headLen;
             double wingY = y2 - uy * headLen;
