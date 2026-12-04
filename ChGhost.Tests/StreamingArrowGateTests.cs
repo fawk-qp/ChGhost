@@ -27,7 +27,7 @@ public sealed class StreamingArrowGateTests
     {
         var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero));
         long gen = 1;
-        var gate = CreateGate(() => gen, minDepth: 10, throttleMs: 40, timeProvider: clock);
+        var gate = CreateGate(() => gen, minDepth: 10, throttleMs: 40, timeProvider: clock, switchHysteresisCp: 0);
 
         // First accepted move renders immediately.
         Assert.True(gate.TryAccept(new CandidateMove("e2e4", 20, false, 0, 10, 1)).ShouldDisplay);
@@ -125,12 +125,90 @@ public sealed class StreamingArrowGateTests
         Assert.False(pacingGate.TryAccept(new CandidateMove("e2e4", 20, false, 0, 12, 1)).ShouldDisplay);
     }
 
+    [Fact]
+    public void HoldsArrowWhenGainIsBelowHysteresisAndSwitchesAtOrAboveHysteresis()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero));
+        long gen = 1;
+        var gate = CreateGate(() => gen, minDepth: 10, throttleMs: 40, timeProvider: clock, switchHysteresisCp: 25);
+
+        // First valid arrow renders immediately.
+        StreamingArrowDecision first = gate.TryAccept(new CandidateMove("e2e4", 20, false, 0, 10, 1));
+        Assert.True(first.ShouldDisplay);
+        Assert.Equal("e2e4", first.MoveUci);
+        Assert.Equal(0, gate.ArrowChangesCount);
+
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+
+        // +24 cp improvement (< 25 cp hysteresis) holds current arrow.
+        Assert.False(gate.TryAccept(new CandidateMove("d2d4", 44, false, 0, 11, 1)).ShouldDisplay);
+        Assert.Equal(0, gate.ArrowChangesCount);
+
+        // +25 cp improvement (>= 25 cp hysteresis) switches arrow.
+        StreamingArrowDecision switched = gate.TryAccept(new CandidateMove("d2d4", 45, false, 0, 12, 1));
+        Assert.True(switched.ShouldDisplay);
+        Assert.Equal("d2d4", switched.MoveUci);
+        Assert.Equal(1, gate.ArrowChangesCount);
+
+        // Updating the currently displayed move's evaluation at a deeper depth updates the baseline.
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+        Assert.False(gate.TryAccept(new CandidateMove("d2d4", 10, false, 0, 13, 1)).ShouldDisplay);
+        StreamingArrowDecision switchedAfterDrop = gate.TryAccept(new CandidateMove("c2c4", 35, false, 0, 14, 1));
+        Assert.True(switchedAfterDrop.ShouldDisplay);
+        Assert.Equal("c2c4", switchedAfterDrop.MoveUci);
+        Assert.Equal(2, gate.ArrowChangesCount);
+    }
+
+    [Fact]
+    public void ForcedMateSwitchesImmediatelyEvenWithinThrottleAndRespectsMateLength()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero));
+        long gen = 1;
+        var gate = CreateGate(() => gen, minDepth: 10, throttleMs: 120, timeProvider: clock, switchHysteresisCp: 25);
+
+        Assert.True(gate.TryAccept(new CandidateMove("e2e4", 950, false, 0, 10, 1)).ShouldDisplay);
+
+        // Within 10ms (< 120ms throttle), finding a forced mate switches immediately.
+        clock.Advance(TimeSpan.FromMilliseconds(10));
+        StreamingArrowDecision mateFound = gate.TryAccept(new CandidateMove("d2d4", 0, IsMate: true, MateIn: 4, Depth: 11, MultiPvIndex: 1));
+        Assert.True(mateFound.ShouldDisplay);
+        Assert.Equal("d2d4", mateFound.MoveUci);
+        Assert.Equal(1, gate.ArrowChangesCount);
+
+        // Slower or equal mate must not replace faster mate.
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+        Assert.False(gate.TryAccept(new CandidateMove("c2c4", 0, IsMate: true, MateIn: 5, Depth: 12, MultiPvIndex: 1)).ShouldDisplay);
+        Assert.False(gate.TryAccept(new CandidateMove("c2c4", 0, IsMate: true, MateIn: 4, Depth: 12, MultiPvIndex: 1)).ShouldDisplay);
+
+        // Shorter mate (M4 -> M2) switches immediately even within throttle.
+        StreamingArrowDecision shorterMate = gate.TryAccept(new CandidateMove("f2f4", 0, IsMate: true, MateIn: 2, Depth: 13, MultiPvIndex: 1));
+        Assert.True(shorterMate.ShouldDisplay);
+        Assert.Equal("f2f4", shorterMate.MoveUci);
+        Assert.Equal(2, gate.ArrowChangesCount);
+    }
+
+    [Fact]
+    public void LosingMateCurrentMoveSwitchesImmediatelyToBetterMove()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero));
+        long gen = 1;
+        var gate = CreateGate(() => gen, minDepth: 10, throttleMs: 120, timeProvider: clock, switchHysteresisCp: 25);
+
+        Assert.True(gate.TryAccept(new CandidateMove("e2e4", 0, IsMate: true, MateIn: -2, Depth: 10, MultiPvIndex: 1)).ShouldDisplay);
+
+        clock.Advance(TimeSpan.FromMilliseconds(10));
+        StreamingArrowDecision escaped = gate.TryAccept(new CandidateMove("d2d4", -120, false, 0, 11, 1));
+        Assert.True(escaped.ShouldDisplay);
+        Assert.Equal("d2d4", escaped.MoveUci);
+    }
+
     private static StreamingArrowGate CreateGate(
         Func<long> readGen,
         long generationId = 1,
         int minDepth = 10,
         int throttleMs = 40,
-        TimeProvider? timeProvider = null) =>
+        TimeProvider? timeProvider = null,
+        int switchHysteresisCp = StreamingArrowGate.DefaultSwitchHysteresisCp) =>
         new(
             generationId,
             readGen,
@@ -141,7 +219,8 @@ public sealed class StreamingArrowGateTests
             antiDrawActive: false,
             position: null,
             twiceSeenRepetitionKeys: null,
-            timeProvider);
+            timeProvider,
+            switchHysteresisCp);
 
     private sealed class TestTimeProvider : TimeProvider
     {

@@ -2,10 +2,18 @@ using ChGhost.Core.Models;
 
 namespace ChGhost.Core.Contracts;
 
+public enum EngineSearchOrigin
+{
+    FreshSearch = 0,
+    PonderAdopted = 1,
+    CompletedPonderHit = 2
+}
+
 public sealed record EngineSearchResult(
     string BestMove,
     string? PonderMove,
-    IReadOnlyList<CandidateMove> Candidates);
+    IReadOnlyList<CandidateMove> Candidates,
+    EngineSearchOrigin Origin = EngineSearchOrigin.FreshSearch);
 
 public interface IChessEngine : IAsyncDisposable
 {

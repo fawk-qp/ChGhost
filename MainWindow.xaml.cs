@@ -137,6 +137,14 @@ namespace ChGhost
         private bool _streamingPreviewIsCastling;
         private ChessPosition? _expectedPostOurMovePosition;
         private string? _lastPonderCandidateReplyMove;
+        private readonly StreamingPonderFallback _streamingPonderFallback = new();
+        private StartedPonderMeta? _lastStartedPonderMeta;
+
+        internal sealed record StartedPonderMeta(
+            string PositionCommand,
+            string RepetitionKey,
+            int MultiPv,
+            int BudgetMs);
 
         public MainWindow()
         {
@@ -1250,6 +1258,7 @@ namespace ChGhost
         {
             _expectedPostOurMovePosition = null;
             _lastPonderCandidateReplyMove = null;
+            _streamingPonderFallback.Reset();
         }
 
         private void ResetBoardTracking()
@@ -1257,6 +1266,7 @@ namespace ChGhost
             Interlocked.Increment(ref _searchGenerationId);
             _engine.CancelPonder();
             _speculativePonderCache.Invalidate();
+            _lastStartedPonderMeta = null;
             _frameChangeDetector.Reset();
             ClearExpectedPostMovePonder();
             CancelHumanDelay();
@@ -1288,6 +1298,8 @@ namespace ChGhost
             Interlocked.Increment(ref _searchGenerationId);
             _engine.CancelPonder();
             _speculativePonderCache.Invalidate();
+            _lastStartedPonderMeta = null;
+            ClearExpectedPostMovePonder();
             _frameChangeDetector.Reset();
             _streamingPreviewMove = "";
             _streamingPreviewIsCastling = false;
@@ -2157,6 +2169,8 @@ namespace ChGhost
                     _lastBoardVisible = false;
                     _engine.CancelPonder();
                     _speculativePonderCache.Invalidate();
+                    _lastStartedPonderMeta = null;
+                    ClearExpectedPostMovePonder();
                     _frameChangeDetector.Reset();
                     ClearDisplayedHintAndOverlay();
                     UpdateUI("Доска перекрыта");
@@ -2246,6 +2260,8 @@ namespace ChGhost
                         _frameChangeDetector.Reset();
                         _engine.CancelPonder();
                         _speculativePonderCache.Invalidate();
+                        _lastStartedPonderMeta = null;
+                        ClearExpectedPostMovePonder();
                         ClearDisplayedHintState();
                         if (_lastBoardVisible)
                         {
@@ -2482,13 +2498,17 @@ namespace ChGhost
                     int? reliableFullmoveNumber = _gameHistory.IsRootedAtStandardStart
                         ? 1 + _gameHistory.Moves.Count / 2
                         : null;
+                    int? previousSideToMoveCp = _lastRawPv1WhiteCp.HasValue
+                        ? BlitzMoveTimeCalculator.FromWhitePerspective(_lastRawPv1WhiteCp.Value, currentPosition.WhiteToMove)
+                        : null;
                     moveTimeMs = BlitzMoveTimeCalculator.Calculate(
                         _settings,
                         _isBlitzTurboMode,
                         currentPosition,
                         legalMoveCount,
                         reliableFullmoveNumber,
-                        _lastEvaluationSwingCp);
+                        _lastEvaluationSwingCp,
+                        previousSideToMoveCp);
                 }
                 string positionCommand = currentPosition is null
                     ? $"position fen {fullFen}"
@@ -2529,6 +2549,7 @@ namespace ChGhost
                 {
                     _engine.CancelPonder();
                     _speculativePonderCache.Invalidate();
+                    _lastStartedPonderMeta = null;
                     bestMove = cachedSnapshot!.BestMove;
                     candidates = cachedSnapshot.Candidates;
                     pvCount = cachedSnapshot.PvCount;
@@ -2582,10 +2603,18 @@ namespace ChGhost
                         suppressStreamingForPacing,
                         antiDrawActive,
                         currentPosition,
-                        antiDrawActive ? _gameHistory.CreateTwiceSeenRepetitionKeys() : null);
+                        antiDrawActive ? _gameHistory.CreateTwiceSeenRepetitionKeys() : null,
+                        timeProvider: null,
+                        switchHysteresisCp: _settings.StreamingSwitchHysteresisCp);
+
+                    if (currentPosition is not null)
+                        _streamingPonderFallback.BeginSearch(currentPosition);
 
                     void HandleStreamPv(CandidateMove candidate)
                     {
+                        if (currentPosition is not null && generationId == Volatile.Read(ref _searchGenerationId))
+                            _streamingPonderFallback.RecordCandidate(currentPosition, candidate);
+
                         StreamingArrowDecision decision = streamingGate.TryAccept(candidate);
                         if (!decision.ShouldDisplay || string.IsNullOrEmpty(decision.MoveUci))
                             return;
@@ -2609,6 +2638,9 @@ namespace ChGhost
                     var sfStopwatch = System.Diagnostics.Stopwatch.StartNew();
                     EngineSearchResult searchResult;
                     bool fromPonderCache = false;
+                    EngineSearchOrigin searchOrigin = EngineSearchOrigin.FreshSearch;
+                    StartedPonderMeta? startedPonder = _lastStartedPonderMeta;
+                    _lastStartedPonderMeta = null;
                     string currentRepKey = currentPosition is not null
                         ? ChessRules.GetRepetitionKey(currentPosition)
                         : fullFen;
@@ -2619,6 +2651,7 @@ namespace ChGhost
                         && _speculativePonderCache.TryTakeMatch(ponderCacheKey, moveTimeMs, out EngineSearchResult? cachedPonder))
                     {
                         fromPonderCache = true;
+                        searchOrigin = EngineSearchOrigin.CompletedPonderHit;
                         searchResult = cachedPonder!;
                         _engine.CancelPonder();
                     }
@@ -2632,6 +2665,9 @@ namespace ChGhost
                             positionCommand,
                             HandleStreamPv,
                             scanToken);
+                        searchOrigin = searchResult.Origin;
+                        if (searchOrigin == EngineSearchOrigin.CompletedPonderHit)
+                            fromPonderCache = true;
                     }
 
                     if (IsStale() || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
@@ -2709,6 +2745,7 @@ namespace ChGhost
                         }
                     }
 
+                    CandidateMove? finalSelectedCandidate = rawPv1;
                     if (useMultiPv)
                     {
                         if (candidates.Count == 0)
@@ -2727,6 +2764,7 @@ namespace ChGhost
                                 AdvisorMode: isAdvisorMode,
                                 StrictBestMove: AntiDrawMoveSelector.ShouldUseStrictBestMove(_settings, humanizerActive, antiDrawSwitched));
                             MoveRecommendation rec = HumanMoveSelector.Select(candidates, stableGrid, humanizerOptions, _rng);
+                            finalSelectedCandidate = rec.Primary;
                             bestMove = rec.Primary.Uci;
                             pickIndex = rec.PickIndex;
                             if (_settings.ShowAdvisorArrows)
@@ -2776,7 +2814,8 @@ namespace ChGhost
                         }
                         else
                         {
-                            ClearExpectedPostMovePonder();
+                            _expectedPostOurMovePosition = null;
+                            _lastPonderCandidateReplyMove = null;
                         }
                     }
                     else
@@ -2784,7 +2823,17 @@ namespace ChGhost
                         ClearExpectedPostMovePonder();
                     }
 
-                    _logger.Info($"[MOVE] black={playAsBlackSnap} | inferMs={inferMs:F1} | dirty={dirtyCount} | sfMs={sfStopwatch.Elapsed.TotalMilliseconds:F1} | ponderHit={fromPonderCache} | delayMs={appliedDelayMs} | pv={pvCount} | pick=#{pickIndex} | fen={fullFen} | best={bestMove}");
+                    string ponderTelemetry = ClassifyPonderTelemetry(
+                        _settings.PonderEnabled,
+                        fromPonderCache,
+                        searchOrigin,
+                        startedPonder,
+                        positionCommand,
+                        currentRepKey);
+                    bool ponderHit = ponderTelemetry is "hit" or "adopt";
+                    int finalDepth = finalSelectedCandidate?.Depth ?? rawPv1?.Depth ?? 0;
+                    string histTelemetry = ClassifyHistoryTelemetry(positionCommand);
+                    _logger.Info($"[MOVE] black={playAsBlackSnap} | inferMs={inferMs:F1} | dirty={dirtyCount} | sfMs={sfStopwatch.Elapsed.TotalMilliseconds:F1} | ponderHit={ponderHit} | ponder={ponderTelemetry} | depth={finalDepth} | flips={streamingGate.ArrowChangesCount} | antiDraw={(antiDrawSwitched ? 1 : 0)} | hist={histTelemetry} | delayMs={appliedDelayMs} | pv={pvCount} | pick=#{pickIndex} | fen={fullFen} | best={bestMove}");
                     _engineResultCache.Store(
                         engineCacheKey,
                         new EngineResultSnapshot(bestMove, candidates, pvCount, pickIndex, _advisorMoves.ToArray(), appliedDelayMs));
@@ -2875,19 +2924,28 @@ namespace ChGhost
         {
             ChessPosition? expectedPos = _expectedPostOurMovePosition;
             string? ponderReply = _lastPonderCandidateReplyMove;
-            ClearExpectedPostMovePonder();
-
-            if (!_settings.PonderEnabled
-                || expectedPos is null
-                || string.IsNullOrWhiteSpace(ponderReply)
-                || _gameHistory.Current is null
-                || !ChessRules.HasSamePosition(_gameHistory.Current, expectedPos))
+            string? resolvedPonderReply = null;
+            if (_gameHistory.Current is not null)
             {
-                return;
+                if (expectedPos is not null
+                    && !string.IsNullOrWhiteSpace(ponderReply)
+                    && ChessRules.HasSamePosition(_gameHistory.Current, expectedPos))
+                {
+                    resolvedPonderReply = ponderReply;
+                }
+                else if (_streamingPonderFallback.TryResolveForPosition(_gameHistory.Current, out string? fallbackPonder))
+                {
+                    resolvedPonderReply = fallbackPonder;
+                }
             }
 
+            ClearExpectedPostMovePonder();
+
+            if (!_settings.PonderEnabled || string.IsNullOrWhiteSpace(resolvedPonderReply))
+                return;
+
             if (!_gameHistory.TryBuildHypotheticalPonderContext(
-                    ponderReply,
+                    resolvedPonderReply,
                     out ChessPosition? predictedPos,
                     out string? predictedCmd,
                     out string? predictedRepKey))
@@ -2900,13 +2958,17 @@ namespace ChGhost
             int? predictedFullmove = _gameHistory.IsRootedAtStandardStart
                 ? 1 + (_gameHistory.Moves.Count + 1) / 2
                 : null;
+            int? previousSideToMoveCp = _lastRawPv1WhiteCp.HasValue
+                ? BlitzMoveTimeCalculator.FromWhitePerspective(_lastRawPv1WhiteCp.Value, predictedPos!.WhiteToMove)
+                : null;
             predictedMoveTimeMs = BlitzMoveTimeCalculator.Calculate(
                 _settings,
                 _isBlitzTurboMode,
                 predictedPos!,
                 legalMoveCount,
                 predictedFullmove,
-                _lastEvaluationSwingCp);
+                _lastEvaluationSwingCp,
+                previousSideToMoveCp);
 
             bool isAdvisorMode = _settings.StealthHumanize && _settings.ShowAdvisorArrows;
             bool antiDrawActive = AntiDrawMoveSelector.IsActive(_settings, _isBlitzTurboMode);
@@ -2915,18 +2977,49 @@ namespace ChGhost
             bool useMultiPv = antiDrawActive || humanizerActive;
             int baseMultiPv = AntiDrawMoveSelector.GetInitialMultiPv(_settings, _isBlitzTurboMode, useMultiPv, humanizerActive);
 
-            int maxPonderCap = Math.Clamp(Math.Max(2000, predictedMoveTimeMs), 200, 5000);
+            int maxPonderCap = Math.Clamp(Math.Max(5000, predictedMoveTimeMs), 200, 60_000);
             int ponderBudgetMs = Math.Clamp(Math.Max(predictedMoveTimeMs, 600), 200, maxPonderCap);
             var cacheKey = SpeculativePonderKey.Build(predictedCmd!, predictedRepKey!, baseMultiPv, _settings);
 
-            _engine.TryStartPonder(
+            if (_engine.TryStartPonder(
                 predictedPos!.ToFen(),
                 ponderBudgetMs,
                 baseMultiPv,
                 predictedCmd!,
                 result => _speculativePonderCache.Store(cacheKey, ponderBudgetMs, result),
-                _appLifetimeCts.Token);
+                _appLifetimeCts.Token))
+            {
+                _lastStartedPonderMeta = new StartedPonderMeta(predictedCmd!, predictedRepKey!, baseMultiPv, ponderBudgetMs);
+            }
         }
+
+        internal static string ClassifyPonderTelemetry(
+            bool ponderEnabled,
+            bool fromSpeculativeCache,
+            EngineSearchOrigin searchOrigin,
+            StartedPonderMeta? startedPonder,
+            string positionCommand,
+            string repetitionKey)
+        {
+            if (!ponderEnabled)
+                return "off";
+            if (fromSpeculativeCache || searchOrigin == EngineSearchOrigin.CompletedPonderHit)
+                return "hit";
+            if (searchOrigin == EngineSearchOrigin.PonderAdopted)
+                return "adopt";
+            if (startedPonder is null)
+                return "miss_unstarted";
+
+            bool samePredictedPosition = string.Equals(startedPonder.PositionCommand, positionCommand, StringComparison.Ordinal)
+                && string.Equals(startedPonder.RepetitionKey, repetitionKey, StringComparison.Ordinal);
+            return samePredictedPosition ? "miss_key" : "miss_wrong_move";
+        }
+
+        internal static string ClassifyHistoryTelemetry(string positionCommand) =>
+            positionCommand.Contains(" moves ", StringComparison.Ordinal)
+            || string.Equals(positionCommand, "position startpos", StringComparison.Ordinal)
+                ? "moves"
+                : "fen";
 
         private void ApplyStreamingPreviewArrow(string uciMove, char[,] grid, string fullFen)
         {
@@ -2973,7 +3066,8 @@ namespace ChGhost
 
         internal static string BuildFullFen(TrackingUpdate tracking, bool playAsBlack)
         {
-            bool whiteToMove = tracking.WhiteToMove ?? !playAsBlack;
+            ArgumentNullException.ThrowIfNull(tracking);
+            bool whiteToMove = tracking.WhiteToMove ?? (tracking.IsWaitingForOpponent ? playAsBlack : !playAsBlack);
             char turn = whiteToMove ? 'w' : 'b';
             string epTarget = tracking.EnPassantTarget;
             bool epMatchesTurn = epTarget != "-" && epTarget.Length == 2

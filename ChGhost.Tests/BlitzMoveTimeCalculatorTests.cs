@@ -134,13 +134,102 @@ public sealed class BlitzMoveTimeCalculatorTests
         Assert.Equal(-99_700, BlitzMoveTimeCalculator.ToWhitePerspective(mate, whiteToMove: false));
     }
 
+    [Theory]
+    [InlineData(500, 325)]
+    [InlineData(900, 325)]
+    [InlineData(99_000, 325)]
+    public void WinningQuietEndgameUsesDiscountedBudgetInsteadOfOnePointFiveX(int previousCp, int expectedMs)
+    {
+        AppSettings settings = Settings();
+        settings.MoveTimeBlitzMs = 500;
+
+        // K+R vs K endgame (PieceCount <= 10) with stable winning eval must use 0.65x (325 ms), not 1.5x (750 ms).
+        int result = Calculate(
+            settings,
+            isBlitz: true,
+            "8/8/4k3/R7/3K4/8/8/8 w - - 0 1",
+            legalMoveCount: 18,
+            reliableFullmoveNumber: null,
+            lastEvaluationSwingCp: 15,
+            previousSideToMoveCp: previousCp);
+
+        Assert.Equal(expectedMs, result);
+    }
+
+    [Fact]
+    public void WinningQuietComplexMiddlegameUsesDiscountedBudget()
+    {
+        AppSettings settings = Settings();
+        settings.MoveTimeBlitzMs = 320;
+
+        int result = Calculate(
+            settings,
+            isBlitz: true,
+            KiwipeteFen,
+            legalMoveCount: 48,
+            reliableFullmoveNumber: 20,
+            lastEvaluationSwingCp: 10,
+            previousSideToMoveCp: 650);
+
+        Assert.Equal(208, result);
+    }
+
+    [Fact]
+    public void WinningPositionWithLargeEvaluationSwingKeepsExtendedBudget()
+    {
+        AppSettings settings = Settings();
+        settings.MoveTimeBlitzMs = 320;
+
+        int result = Calculate(
+            settings,
+            isBlitz: true,
+            "8/8/4k3/R7/3K4/8/8/8 w - - 0 1",
+            legalMoveCount: 18,
+            reliableFullmoveNumber: 50,
+            lastEvaluationSwingCp: 140,
+            previousSideToMoveCp: 650);
+
+        Assert.Equal(480, result);
+    }
+
+    [Theory]
+    [InlineData(499)]
+    [InlineData(0)]
+    [InlineData(-600)]
+    [InlineData(null)]
+    public void NonDominantOrLosingEndgameKeepsFullExtendedBudget(int? previousCp)
+    {
+        AppSettings settings = Settings();
+        settings.MoveTimeBlitzMs = 320;
+
+        int result = Calculate(
+            settings,
+            isBlitz: true,
+            "8/8/4k3/R7/3K4/8/8/8 w - - 0 1",
+            legalMoveCount: 18,
+            reliableFullmoveNumber: 50,
+            lastEvaluationSwingCp: 10,
+            previousSideToMoveCp: previousCp);
+
+        Assert.Equal(480, result);
+    }
+
+    [Fact]
+    public void FromWhitePerspectiveFlipsSignForBlackToMove()
+    {
+        Assert.Equal(600, BlitzMoveTimeCalculator.FromWhitePerspective(600, whiteToMove: true));
+        Assert.Equal(600, BlitzMoveTimeCalculator.FromWhitePerspective(-600, whiteToMove: false));
+        Assert.Equal(-600, BlitzMoveTimeCalculator.FromWhitePerspective(600, whiteToMove: false));
+    }
+
     private static int Calculate(
         AppSettings settings,
         bool isBlitz,
         string fen,
         int legalMoveCount,
         int? reliableFullmoveNumber,
-        int? lastEvaluationSwingCp)
+        int? lastEvaluationSwingCp,
+        int? previousSideToMoveCp = null)
     {
         ChessPosition position = Parse(fen);
         return BlitzMoveTimeCalculator.Calculate(
@@ -149,7 +238,8 @@ public sealed class BlitzMoveTimeCalculatorTests
             position,
             legalMoveCount,
             reliableFullmoveNumber,
-            lastEvaluationSwingCp);
+            lastEvaluationSwingCp,
+            previousSideToMoveCp);
     }
 
     private static AppSettings Settings() => AppSettings.CreateDefaults();

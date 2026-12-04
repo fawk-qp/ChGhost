@@ -160,9 +160,43 @@ public class StockfishEngineTests
             cancellationToken: CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.NotEqual("(none)", result.BestMove);
+        Assert.Equal(EngineSearchOrigin.PonderAdopted, result.Origin);
         Assert.NotEmpty(adoptedUpdates);
         Assert.Equal(SearchLifecycleState.Idle, engine.LifecycleState);
         Assert.False(engine.IsPonderActive);
+    }
+
+    [Fact]
+    public async Task CompletedPonder_ReturnsCompletedPonderHitOriginOnMatchingSearch()
+    {
+        string? enginePath = FindStockfishExecutable();
+        if (enginePath is null)
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("CHGHOST_REQUIRE_STOCKFISH"), "1", StringComparison.Ordinal))
+                Assert.Fail("CHGHOST_REQUIRE_STOCKFISH=1 is set, but stockfish.exe was not found.");
+            return;
+        }
+
+        const string fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        const string posCmd = "position startpos moves e2e4";
+        await using var engine = new StockfishEngine(enginePath, AppSettings.CreateDefaults(), new TestLogger());
+        await engine.EnsureRunningAsync(CancellationToken.None);
+
+        var completedTcs = new TaskCompletionSource<EngineSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(engine.TryStartPonder(fen, 80, 1, posCmd, res => completedTcs.TrySetResult(res), CancellationToken.None));
+        await completedTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(50);
+
+        EngineSearchResult result = await engine.SearchOrAdoptPonderAsync(
+            fen,
+            moveTimeMs: 80,
+            multiPv: 1,
+            positionCommand: posCmd,
+            onPvUpdate: null,
+            cancellationToken: CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.NotEqual("(none)", result.BestMove);
+        Assert.Equal(EngineSearchOrigin.CompletedPonderHit, result.Origin);
     }
 
     [Fact]
@@ -284,6 +318,7 @@ public class StockfishEngineTests
             cancellationToken: CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.NotEqual("(none)", result.BestMove);
+        Assert.Equal(EngineSearchOrigin.FreshSearch, result.Origin);
         Assert.Equal(1, engine.ProcessStartCount);
         Assert.Equal(SearchLifecycleState.Idle, engine.LifecycleState);
     }

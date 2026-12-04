@@ -11,26 +11,30 @@ public sealed record StreamingArrowDecision(
 /// <summary>
 /// Thread-safe, generation-scoped gate for preliminary PV1 streaming updates.
 /// Enforces minimum depth, pacing protection, threefold-repetition suppression,
-/// unchanged-move deduplication, and UI redraw throttling.
+/// evaluation hysteresis with mate priority, unchanged-move deduplication, and UI redraw throttling.
 /// </summary>
 public sealed class StreamingArrowGate
 {
+    public const int DefaultSwitchHysteresisCp = 25;
+
     private readonly object _sync = new();
     private readonly long _generationId;
     private readonly Func<long> _readCurrentGeneration;
     private readonly bool _enabled;
     private readonly int _minDepth;
     private readonly int _throttleMs;
+    private readonly int _switchHysteresisCp;
     private readonly bool _suppressForPacing;
     private readonly bool _antiDrawActive;
     private readonly ChessPosition? _position;
     private readonly IReadOnlySet<string>? _twiceSeenRepetitionKeys;
     private readonly TimeProvider _timeProvider;
 
-    private string? _lastDisplayedUci;
+    private CandidateMove? _lastDisplayedCandidate;
     private DateTimeOffset _lastDispatchUtc;
     private bool _hasDispatched;
     private bool _finalized;
+    private int _arrowChangesCount;
 
     public StreamingArrowGate(
         long generationId,
@@ -42,7 +46,8 @@ public sealed class StreamingArrowGate
         bool antiDrawActive,
         ChessPosition? position,
         IReadOnlySet<string>? twiceSeenRepetitionKeys,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        int switchHysteresisCp = DefaultSwitchHysteresisCp)
     {
         ArgumentNullException.ThrowIfNull(readCurrentGeneration);
         _generationId = generationId;
@@ -50,6 +55,7 @@ public sealed class StreamingArrowGate
         _enabled = enabled;
         _minDepth = Math.Clamp(minDepth, 1, 40);
         _throttleMs = Math.Clamp(throttleMs, 0, 1000);
+        _switchHysteresisCp = Math.Clamp(switchHysteresisCp, 0, 300);
         _suppressForPacing = suppressForPacing;
         _antiDrawActive = antiDrawActive;
         _position = position;
@@ -58,6 +64,12 @@ public sealed class StreamingArrowGate
     }
 
     public long GenerationId => _generationId;
+
+    /// <summary>Number of times the displayed streaming arrow switched to a different move.</summary>
+    public int ArrowChangesCount
+    {
+        get { lock (_sync) return _arrowChangesCount; }
+    }
 
     /// <summary>Marks this generation as finalized so no trailing PV updates can emit.</summary>
     public void MarkFinalized()
@@ -93,21 +105,66 @@ public sealed class StreamingArrowGate
             if (_finalized || _generationId != _readCurrentGeneration())
                 return new StreamingArrowDecision(false, null, candidate.Depth);
 
-            if (string.Equals(_lastDisplayedUci, candidate.Uci, StringComparison.OrdinalIgnoreCase))
+            DateTimeOffset now = _timeProvider.GetUtcNow();
+            if (!_hasDispatched || _lastDisplayedCandidate is null)
+            {
+                _lastDisplayedCandidate = candidate;
+                _lastDispatchUtc = now;
+                _hasDispatched = true;
+                return new StreamingArrowDecision(true, candidate.Uci, candidate.Depth);
+            }
+
+            if (string.Equals(_lastDisplayedCandidate.Uci, candidate.Uci, StringComparison.OrdinalIgnoreCase))
+            {
+                if (candidate.Depth >= _lastDisplayedCandidate.Depth)
+                    _lastDisplayedCandidate = candidate;
+                return new StreamingArrowDecision(false, null, candidate.Depth);
+            }
+
+            (bool shouldSwitch, bool bypassThrottle) = EvaluateSwitch(
+                _lastDisplayedCandidate,
+                candidate,
+                _switchHysteresisCp);
+            if (!shouldSwitch)
                 return new StreamingArrowDecision(false, null, candidate.Depth);
 
-            DateTimeOffset now = _timeProvider.GetUtcNow();
-            if (_hasDispatched && _throttleMs > 0
+            if (!bypassThrottle && _throttleMs > 0
                 && (now - _lastDispatchUtc).TotalMilliseconds < _throttleMs)
             {
                 return new StreamingArrowDecision(false, null, candidate.Depth);
             }
 
-            _lastDisplayedUci = candidate.Uci;
+            _lastDisplayedCandidate = candidate;
             _lastDispatchUtc = now;
-            _hasDispatched = true;
+            _arrowChangesCount++;
             return new StreamingArrowDecision(true, candidate.Uci, candidate.Depth);
         }
+    }
+
+    private static (bool ShouldSwitch, bool BypassThrottle) EvaluateSwitch(
+        CandidateMove current,
+        CandidateMove next,
+        int hysteresisCp)
+    {
+        bool currentWinningMate = current.IsMate && current.MateIn > 0;
+        bool currentLosingMate = current.IsMate && current.MateIn < 0;
+        bool nextWinningMate = next.IsMate && next.MateIn > 0;
+        bool nextLosingMate = next.IsMate && next.MateIn < 0;
+
+        if (nextWinningMate && (!currentWinningMate || next.MateIn < current.MateIn))
+            return (true, true);
+
+        if (currentWinningMate && (!nextWinningMate || next.MateIn >= current.MateIn))
+            return (false, false);
+
+        if (currentLosingMate && next.EffectiveCp > current.EffectiveCp)
+            return (true, true);
+
+        if (!nextLosingMate && current.EffectiveCp <= -150 && next.EffectiveCp >= -50)
+            return (true, true);
+
+        bool exceedsHysteresis = next.EffectiveCp - current.EffectiveCp >= hysteresisCp;
+        return (exceedsHysteresis, false);
     }
 
     private bool WouldCauseProtectedThreefold(CandidateMove candidate)

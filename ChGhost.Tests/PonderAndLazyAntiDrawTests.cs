@@ -181,6 +181,116 @@ public sealed class PonderAndLazyAntiDrawTests
         Assert.False(cache.TryTakeMatch(key, requiredMoveTimeMs: 180, out _));
     }
 
+    [Fact]
+    public void BuildFullFen_UsesWaitingForOpponentTurnWhenHistoryConfidenceUnknown()
+    {
+        var grid = new char[8, 8];
+        var waitingAsWhite = new TrackingUpdate
+        {
+            Grid = grid,
+            StableFen = "8/8/8/4k3/8/3K4/8/R7",
+            CastlingRights = "-",
+            IsWaitingForOpponent = true,
+            WhiteToMove = null
+        };
+        Assert.Equal("8/8/8/4k3/8/3K4/8/R7 b - - 0 1", MainWindow.BuildFullFen(waitingAsWhite, playAsBlack: false));
+
+        var waitingAsBlack = new TrackingUpdate
+        {
+            Grid = grid,
+            StableFen = "8/8/8/4k3/8/3K4/8/R7",
+            CastlingRights = "-",
+            IsWaitingForOpponent = true,
+            WhiteToMove = null
+        };
+        Assert.Equal("8/8/8/4k3/8/3K4/8/R7 w - - 0 1", MainWindow.BuildFullFen(waitingAsBlack, playAsBlack: true));
+    }
+
+    [Fact]
+    public void MidgameUnknownHistoryTurnFallbackPreservesGameHistoryAndSpeculativePonderMatch()
+    {
+        var history = new GameHistorySession();
+        const string midgameFen = "8/R7/8/4k3/8/3K4/8/8 w - - 0 1";
+        ChessPosition initial = Parse(midgameFen);
+        history.Update(midgameFen);
+
+        Assert.True(ChessRules.TryApplyMove(initial, "a7a1", out ChessPosition? expectedAfterOurMove));
+        var waitingUpdate = new TrackingUpdate
+        {
+            Grid = expectedAfterOurMove!.Grid,
+            StableFen = "8/8/8/4k3/8/3K4/8/R7",
+            CastlingRights = "-",
+            IsWaitingForOpponent = true,
+            WhiteToMove = null
+        };
+
+        string waitingFen = MainWindow.BuildFullFen(waitingUpdate, playAsBlack: false);
+        history.Update(waitingFen);
+        Assert.True(ChessRules.HasSamePosition(history.Current!, expectedAfterOurMove));
+
+        Assert.True(history.TryBuildHypotheticalPonderContext(
+            "e5d5",
+            out ChessPosition? predictedPos,
+            out string? predictedCmd,
+            out string? predictedRepKey));
+
+        var ourTurnUpdate = new TrackingUpdate
+        {
+            Grid = predictedPos!.Grid,
+            StableFen = "8/8/8/3k4/8/3K4/8/R7",
+            CastlingRights = "-",
+            IsWaitingForOpponent = false,
+            WhiteToMove = null
+        };
+        string ourTurnFen = MainWindow.BuildFullFen(ourTurnUpdate, playAsBlack: false);
+        history.Update(ourTurnFen);
+
+        Assert.Equal(predictedCmd, history.BuildPositionCommand(ourTurnFen));
+        Assert.Equal(predictedRepKey, ChessRules.GetRepetitionKey(history.Current!));
+        Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry(history.BuildPositionCommand(ourTurnFen)));
+    }
+
+    [Fact]
+    public void StreamingPonderFallback_ResolvesLegalPonderWhenUserPlaysStreamedMoveDuringActiveSearch()
+    {
+        var fallback = new StreamingPonderFallback();
+        ChessPosition root = Parse(ChessPosition.StandardStartFen);
+        fallback.BeginSearch(root);
+
+        fallback.RecordCandidate(root, new CandidateMove("e2e4", 25, false, 0, 14, 1, "c7c5"));
+        fallback.RecordCandidate(root, new CandidateMove("e2e4", 28, false, 0, 15, 1, null));
+        fallback.RecordCandidate(root, new CandidateMove("d2d4", 35, false, 0, 16, 1, "d7d5"));
+
+        // User played the earlier streamed move e2e4 before search finished or switched to d2d4.
+        Assert.True(ChessRules.TryApplyMove(root, "e2e4", out ChessPosition? afterE4));
+        Assert.True(fallback.TryResolveForPosition(afterE4!, out string? e4Ponder));
+        Assert.Equal("c7c5", e4Ponder);
+
+        // Illegal ponder moves are never stored or returned.
+        fallback.RecordCandidate(root, new CandidateMove("g1f3", 20, false, 0, 16, 1, "e7e4"));
+        Assert.True(ChessRules.TryApplyMove(root, "g1f3", out ChessPosition? afterNf3));
+        Assert.False(fallback.TryResolveForPosition(afterNf3!, out _));
+    }
+
+    [Fact]
+    public void ClassifyPonderAndHistoryTelemetry_CoversAllExpectedOutcomes()
+    {
+        var meta = new MainWindow.StartedPonderMeta("position startpos moves e2e4 e7e5", "rep-1", 1, 600);
+
+        Assert.Equal("off", MainWindow.ClassifyPonderTelemetry(false, false, EngineSearchOrigin.FreshSearch, meta, "position startpos moves e2e4 e7e5", "rep-1"));
+        Assert.Equal("hit", MainWindow.ClassifyPonderTelemetry(true, true, EngineSearchOrigin.CompletedPonderHit, meta, "position startpos moves e2e4 e7e5", "rep-1"));
+        Assert.Equal("hit", MainWindow.ClassifyPonderTelemetry(true, false, EngineSearchOrigin.CompletedPonderHit, meta, "position startpos moves e2e4 e7e5", "rep-1"));
+        Assert.Equal("adopt", MainWindow.ClassifyPonderTelemetry(true, false, EngineSearchOrigin.PonderAdopted, meta, "position startpos moves e2e4 e7e5", "rep-1"));
+        Assert.Equal("miss_unstarted", MainWindow.ClassifyPonderTelemetry(true, false, EngineSearchOrigin.FreshSearch, null, "position startpos moves e2e4 e7e5", "rep-1"));
+        Assert.Equal("miss_wrong_move", MainWindow.ClassifyPonderTelemetry(true, false, EngineSearchOrigin.FreshSearch, meta, "position startpos moves e2e4 c7c5", "rep-2"));
+        Assert.Equal("miss_key", MainWindow.ClassifyPonderTelemetry(true, false, EngineSearchOrigin.FreshSearch, meta, "position startpos moves e2e4 e7e5", "rep-1"));
+
+        Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry("position startpos"));
+        Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry("position startpos moves e2e4 e7e5"));
+        Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry("position fen 8/R7/8/4k3/8/3K4/8/8 w - - 0 1 moves a7a1"));
+        Assert.Equal("fen", MainWindow.ClassifyHistoryTelemetry("position fen 8/R7/8/4k3/8/3K4/8/8 w - - 0 1"));
+    }
+
     private static ChessPosition Parse(string fen)
     {
         Assert.True(ChessPosition.TryParse(fen, out ChessPosition? pos));

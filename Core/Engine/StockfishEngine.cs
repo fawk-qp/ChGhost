@@ -281,7 +281,7 @@ public sealed class StockfishEngine : IChessEngine
             CandidateMove? pv1 = completedEntry.Result.Candidates.FirstOrDefault(c => c.MultiPvIndex == 1);
             if (pv1 is not null)
                 onPvUpdate?.Invoke(pv1);
-            return completedEntry.Result;
+            return completedEntry.Result with { Origin = EngineSearchOrigin.CompletedPonderHit };
         }
 
         if (adoptedSession is not null)
@@ -293,7 +293,8 @@ public sealed class StockfishEngine : IChessEngine
                 adoptedSession.RequestEarlyStop();
 
             using CancellationTokenRegistration abortReg = cancellationToken.Register(() => adoptedSession.RequestAbort());
-            return await adoptedSession.Completion.Task.ConfigureAwait(false);
+            EngineSearchResult adoptedResult = await adoptedSession.Completion.Task.ConfigureAwait(false);
+            return adoptedResult with { Origin = EngineSearchOrigin.PonderAdopted };
         }
 
         mismatchSession?.RequestAbort();

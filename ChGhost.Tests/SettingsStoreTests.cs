@@ -31,6 +31,7 @@ public class SettingsStoreTests
         Assert.True(settings.StreamingPvEnabled);
         Assert.Equal(10, settings.StreamingMinDepth);
         Assert.Equal(40, settings.StreamingUiThrottleMs);
+        Assert.Equal(25, settings.StreamingSwitchHysteresisCp);
         Assert.True(settings.PonderEnabled);
         Assert.True(settings.LazyAntiDrawMultiPv);
     }
@@ -342,6 +343,22 @@ public class SettingsStoreTests
         settings.Normalize();
 
         Assert.Equal(expected, settings.StreamingUiThrottleMs);
+    }
+
+    [Theory]
+    [InlineData(-10, 0)]
+    [InlineData(0, 0)]
+    [InlineData(25, 25)]
+    [InlineData(300, 300)]
+    [InlineData(500, 300)]
+    public void StreamingSwitchHysteresisCpIsClamped(int configured, int expected)
+    {
+        var settings = AppSettings.CreateDefaults();
+        settings.StreamingSwitchHysteresisCp = configured;
+
+        settings.Normalize();
+
+        Assert.Equal(expected, settings.StreamingSwitchHysteresisCp);
     }
 
     private sealed class TestLogger : IAppLogger

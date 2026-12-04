@@ -20,6 +20,7 @@ public sealed class AppSettings
     public bool StreamingPvEnabled { get; set; } = true;
     public int StreamingMinDepth { get; set; } = 10;
     public int StreamingUiThrottleMs { get; set; } = 40;
+    public int StreamingSwitchHysteresisCp { get; set; } = 25;
     public bool PonderEnabled { get; set; } = true;
     public bool LazyAntiDrawMultiPv { get; set; } = true;
     public string RecognizerMode { get; set; } = "Auto";
@@ -73,6 +74,7 @@ public sealed class AppSettings
         , StreamingPvEnabled = true
         , StreamingMinDepth = 10
         , StreamingUiThrottleMs = 40
+        , StreamingSwitchHysteresisCp = 25
         , PonderEnabled = true
         , LazyAntiDrawMultiPv = true
         , RecognizerMode = "Auto"
@@ -114,6 +116,7 @@ public sealed class AppSettings
         CommandTimeoutMs = Math.Clamp(CommandTimeoutMs, 250, 60_000);
         StreamingMinDepth = Math.Clamp(StreamingMinDepth, 1, 40);
         StreamingUiThrottleMs = Math.Clamp(StreamingUiThrottleMs, 0, 1000);
+        StreamingSwitchHysteresisCp = Math.Clamp(StreamingSwitchHysteresisCp, 0, 300);
         RecognizerMode = RecognizerMode?.Trim().ToLowerInvariant() switch
         {
             "onnx" => "Onnx",
