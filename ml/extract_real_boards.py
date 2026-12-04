@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -45,8 +46,9 @@ def load_manifest(path: Path) -> list[dict[str, Any]]:
 
 
 def _font(size: int) -> ImageFont.ImageFont:
-    candidates = (Path("C:/Windows/Fonts/segoeuib.ttf"), Path("C:/Windows/Fonts/arialbd.ttf"))
-    for candidate in candidates:
+    font_dir = Path(os.environ.get("CHGHOST_FONT_DIR", Path(os.environ.get("WINDIR", ML_ROOT)) / "Fonts"))
+    for name in ("segoeuib.ttf", "arialbd.ttf"):
+        candidate = font_dir / name
         if candidate.exists():
             try:
                 return ImageFont.truetype(str(candidate), size)

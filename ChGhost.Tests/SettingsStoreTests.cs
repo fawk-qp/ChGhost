@@ -44,7 +44,8 @@ public class SettingsStoreTests
         settings.AntiDrawEnabled = false;
         settings.AntiDrawMultiPv = 5;
         settings.MoveOverheadMs = 55;
-        settings.SyzygyPath = "C:/tablebases";
+        string tablebases = Path.Combine(directory.Path, "tablebases");
+        settings.SyzygyPath = tablebases;
 
         store.Save(settings);
         AppSettings loaded = store.Load();
@@ -56,7 +57,7 @@ public class SettingsStoreTests
         Assert.False(loaded.AntiDrawEnabled);
         Assert.Equal(5, loaded.AntiDrawMultiPv);
         Assert.Equal(55, loaded.MoveOverheadMs);
-        Assert.Equal("C:/tablebases", loaded.SyzygyPath);
+        Assert.Equal(tablebases, loaded.SyzygyPath);
     }
 
     [Fact]
@@ -132,8 +133,8 @@ public class SettingsStoreTests
     [Theory]
     [InlineData(null)]
     [InlineData(" ")]
-    [InlineData("C:/tb\u0000bad")]
-    [InlineData("C:/tb\nquit")]
+    [InlineData("tb\u0000bad")]
+    [InlineData("tb\nquit")]
     public void InvalidSyzygyPathIsNormalizedToEmpty(string? configured)
     {
         var settings = AppSettings.CreateDefaults();

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import os
 import random
 import re
 from functools import lru_cache
@@ -102,8 +103,10 @@ class ThemeRepository:
 @lru_cache(maxsize=1)
 def _fonts() -> tuple[ImageFont.ImageFont, ...]:
     fonts: list[ImageFont.ImageFont] = []
-    for path in ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arial.ttf"):
-        if Path(path).exists():
+    font_dir = Path(os.environ.get("CHGHOST_FONT_DIR", Path(os.environ.get("WINDIR", ML_ROOT)) / "Fonts"))
+    for name in ("segoeui.ttf", "segoeuib.ttf", "arial.ttf"):
+        path = font_dir / name
+        if path.is_file():
             for size in (12, 14, 16, 18):
                 try:
                     fonts.append(ImageFont.truetype(path, size))

@@ -2,16 +2,16 @@
   <img src="./docs/assets/banner.svg" alt="ChGhost v2.4.2 — ONNX Vision Chess Overlay Trainer" width="100%" />
 </p>
 
+# ChGhost v2.4.2
+
+ChGhost is a click-through chess overlay for local position analysis on Windows x64 (.NET 10, WPF). It captures the board region, recognizes pieces with ONNX (or a template fallback), validates the position as FEN, and sends it to Stockfish over UCI.
+
 <p align="center">
   <img src="https://img.shields.io/badge/.NET%2010-WPF%20x64-242933?style=flat-square&labelColor=0D1117&logo=dotnet&logoColor=F2F4F8" alt=".NET 10 WPF x64" />
   <img src="https://img.shields.io/badge/ONNX%20Runtime-64x64%20%2B%2048x48-242933?style=flat-square&labelColor=0D1117&logo=onnx&logoColor=F2F4F8" alt="ONNX Runtime" />
   <img src="https://img.shields.io/badge/Engine-Stockfish%20UCI-161B22?style=flat-square&labelColor=0D1117" alt="Stockfish UCI" />
   <img src="https://img.shields.io/badge/xUnit-377%2F377%20Pass-242933?style=flat-square&labelColor=0D1117" alt="377/377 xUnit Pass" />
   <img src="https://img.shields.io/badge/Overlay%20UI-Russian%20Preserved-161B22?style=flat-square&labelColor=0D1117" alt="Russian Overlay UI Preserved" />
-</p>
-
-<p align="center">
-  <strong>ChGhost v2.4.2</strong> is a Windows x64 WPF educational chess overlay trainer for local desktop position analysis — capturing the board region, recognizing pieces via dual ONNX vision (or template fallback), validating legal FEN state, and querying Stockfish over UCI.
 </p>
 
 > **Language note:** The overlay UI, status messages, and diagnostic prompts intentionally remain in Russian, while all documentation is in English.
@@ -112,7 +112,7 @@ All global hotkeys use `Alt` (`MOD_NOREPEAT`).
 | `StealthHumanize` / `MultiPvCount` | `true` / `4` | Advisor mode toggle and MultiPV line budget |
 | `HumanMaxCpLoss` / `HumanTemperature` | `45` / `32` | Humanized candidate tolerance (`0–300` CP) and softmax temperature |
 | `ShowAdvisorArrows` / `AdvisorMaxGapCp` | `true` / `65` | Secondary advisor arrows and CP gap ceiling |
-| `AdvisorArrowColor1` / `AdvisorArrowColor2` / `Opacity` | `#00E5FF` / `#E040FB` / `0.82` | Overlay arrow styling |
+| `AdvisorArrowColor1` / `AdvisorArrowColor2` / `Opacity` | `#00E5FF` / `#E040FB` / `0.82` | Runtime overlay arrow colors and opacity |
 | `HumanPacingEnabled` / `HumanDelay*Ms` | `true` / `120–950`, `400–2600` | Pre-hint pacing delay bounds for blitz and rapid |
 
 </details>
@@ -139,8 +139,10 @@ python train_onnx.py --arch tiny --tile-size 48
 ## Quick Start (Build & Test)
 
 ```powershell
-dotnet test -c Release
+dotnet test --verbosity minimal
 dotnet publish .\ChGhost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:SatelliteResourceLanguages=ru -o .\Release_Build
 ```
+
+Local Debug run (.NET SDK 10.0.404): 377 passed, 0 failed, 0 skipped. The test runner reported 2 s, excluding restore and build.
 
 Both `models\pieces_48x48_tiny.onnx` and `models\pieces_64x64_universal.onnx` are tracked and copied automatically; keep `stockfish.exe` beside `ChGhost.exe`. Author: **Radim** ([`@fawk-qp`](https://github.com/fawk-qp)).

@@ -4,7 +4,7 @@
 
 ## 1. Установка на Windows 11
 
-Нужен 64-bit **Python 3.11**. Все команды ниже выполняются из `D:\Projects\ChGhost\ml` в PowerShell.
+Нужен 64-bit **Python 3.11**. В PowerShell перейдите из корня репозитория в `ml` (`cd ml`). Все команды ниже выполняются из этой папки. Каталог шрифтов можно указать через `CHGHOST_FONT_DIR`.
 
 ```powershell
 py -3.11 -m venv .venv

@@ -1,5 +1,6 @@
 import argparse
 import io
+import os
 import random
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -137,16 +138,13 @@ def jitter_color(rgb: tuple[int, int, int], rng: random.Random, delta: int = 14)
 
 
 def load_fonts() -> list[ImageFont.FreeTypeFont | ImageFont.ImageFont]:
-    candidates = [
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/segoeuib.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-        "C:/Windows/Fonts/arialbd.ttf",
-        "C:/Windows/Fonts/consola.ttf",
-    ]
+    script_dir = Path(__file__).resolve().parent
+    font_dir = Path(os.environ.get("CHGHOST_FONT_DIR", Path(os.environ.get("WINDIR", script_dir)) / "Fonts"))
+    candidates = ("segoeui.ttf", "segoeuib.ttf", "arial.ttf", "arialbd.ttf", "consola.ttf")
     fonts = []
-    for path in candidates:
-        if Path(path).exists():
+    for name in candidates:
+        path = font_dir / name
+        if path.is_file():
             for size in (12, 14, 16, 18):
                 try:
                     fonts.append(ImageFont.truetype(path, size))
