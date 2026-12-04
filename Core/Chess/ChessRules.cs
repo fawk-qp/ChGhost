@@ -147,6 +147,7 @@ public static class ChessRules
         int direction = white ? -1 : 1;
         int startR = white ? 6 : 1;
         int promotionR = white ? 0 : 7;
+        int enPassantTargetR = white ? 2 : 5;
         int oneR = r + direction;
 
         if (IsInside(oneR, c) && position.Grid[oneR, c] == '1')
@@ -168,7 +169,8 @@ public static class ChessRules
 
             char target = position.Grid[toR, toC];
             bool capture = target != '1' && char.IsUpper(target) != white;
-            bool enPassant = target == '1'
+            bool enPassant = toR == enPassantTargetR
+                && target == '1'
                 && string.Equals(ToSquare(toR, toC), position.EnPassantTarget, StringComparison.Ordinal)
                 && position.Grid[r, toC] == (white ? 'p' : 'P');
             if (!capture && !enPassant)

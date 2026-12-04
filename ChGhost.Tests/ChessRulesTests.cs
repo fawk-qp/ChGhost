@@ -108,6 +108,18 @@ public sealed class ChessRulesTests
         Assert.Equal('1', next.Grid[1, 0]);
     }
 
+    [Theory]
+    [InlineData("4k3/8/8/8/8/8/3pP3/4K3 w - d3 0 1", "e2d3")]
+    [InlineData("4k3/3Pp3/8/8/8/8/8/4K3 b - d6 0 1", "e7d6")]
+    public void EnPassantOnWrongRankForSideToMoveIsIgnored(string fen, string move)
+    {
+        Assert.True(ChessPosition.TryParse(fen, out ChessPosition? position));
+
+        Assert.DoesNotContain(move, ChessRules.GetLegalMoves(position!));
+        Assert.False(ChessRules.TryApplyMove(position!, move, out _));
+        Assert.EndsWith(" -", ChessRules.GetRepetitionKey(position!));
+    }
+
     [Fact]
     public void EnPassantRemovesTheCapturedPawn()
     {
