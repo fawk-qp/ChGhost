@@ -68,6 +68,12 @@ public sealed class StreamingArrowGate
 
     public long GenerationId => _generationId;
 
+    /// <summary>Whether this generation has been finalized and can no longer emit streaming updates.</summary>
+    public bool IsFinalized
+    {
+        get { lock (_sync) return _finalized; }
+    }
+
     /// <summary>Number of times the displayed streaming arrow switched to a different move.</summary>
     public int ArrowChangesCount
     {
@@ -116,6 +122,9 @@ public sealed class StreamingArrowGate
                 _hasDispatched = true;
                 return new StreamingArrowDecision(true, candidate.Uci, candidate.Depth);
             }
+
+            if (candidate.Depth < _lastDisplayedCandidate.Depth)
+                return new StreamingArrowDecision(false, null, candidate.Depth);
 
             if (string.Equals(_lastDisplayedCandidate.Uci, candidate.Uci, StringComparison.OrdinalIgnoreCase))
             {

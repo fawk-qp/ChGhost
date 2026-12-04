@@ -491,15 +491,7 @@ public sealed class StockfishEngine : IChessEngine
                 abortToken: session.AbortCts.Token,
                 earlyStopToken: session.StopSearchCts.Token).ConfigureAwait(false);
 
-            try
-            {
-                onCompleted?.Invoke(result);
-            }
-            catch (Exception ex)
-            {
-                _logger.Warn($"Ponder completion callback failed: {ex.Message}");
-            }
-
+            bool shouldNotifyCompleted;
             lock (_ponderLock)
             {
                 lock (session.Sync)
@@ -511,13 +503,26 @@ public sealed class StockfishEngine : IChessEngine
                 if (ReferenceEquals(_activePonder, session))
                     _activePonder = null;
 
-                if (!session.Adopted)
+                shouldNotifyCompleted = !session.Adopted;
+                if (shouldNotifyCompleted)
                 {
                     _lastCompletedPonder = new CompletedPonderEntry(
                         session.PositionCommand,
                         session.MultiPv,
                         session.MoveTimeMs,
                         result);
+                }
+            }
+
+            if (shouldNotifyCompleted)
+            {
+                try
+                {
+                    onCompleted?.Invoke(result);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn($"Ponder completion callback failed: {ex.Message}");
                 }
             }
 

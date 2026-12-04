@@ -190,14 +190,23 @@ public sealed class GameHistorySession
 
         foreach (string m1 in ChessRules.GetLegalMoves(current))
         {
-            if (!ChessRules.TryApplyMove(current, m1, out ChessPosition? mid))
+            if (!ChessRules.TryApplyValidatedMove(current, m1, out ChessPosition? mid))
                 continue;
-            if (CountDiffSquares(mid!.Grid, recognized.Grid) > 4)
+            int midDiff = CountDiffSquares(mid!.Grid, recognized.Grid);
+            if (midDiff is < 2 or > 4)
                 continue;
 
             foreach (string m2 in ChessRules.GetLegalMoves(mid))
             {
-                if (!ChessRules.TryApplyMove(mid, m2, out ChessPosition? next))
+                (int fromR, int fromC, int toR, int toC) = ChessRules.DecodeUciSquares(m2);
+                if (mid.Grid[fromR, fromC] == recognized.Grid[fromR, fromC]
+                    || mid.Grid[toR, toC] == recognized.Grid[toR, toC]
+                    || recognized.Grid[fromR, fromC] != '1')
+                {
+                    continue;
+                }
+
+                if (!ChessRules.TryApplyValidatedMove(mid, m2, out ChessPosition? next))
                     continue;
                 if (!GridsEqual(next!.Grid, recognized.Grid)
                     || !ChessRules.HasSamePosition(next, recognized))

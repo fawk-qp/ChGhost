@@ -109,7 +109,9 @@ public sealed class StreamingArrowGateTests
         Assert.False(gate.TryAccept(new CandidateMove("e2e4", 20, false, 0, 12, 1)).ShouldDisplay);
 
         var finalizedGate = CreateGate(() => 7, generationId: 7, minDepth: 10);
+        Assert.False(finalizedGate.IsFinalized);
         finalizedGate.MarkFinalized();
+        Assert.True(finalizedGate.IsFinalized);
         Assert.False(finalizedGate.TryAccept(new CandidateMove("e2e4", 20, false, 0, 12, 1)).ShouldDisplay);
 
         var pacingGate = new StreamingArrowGate(
@@ -231,6 +233,28 @@ public sealed class StreamingArrowGateTests
         Assert.True(depthJumpSwitch.ShouldDisplay);
         Assert.Equal("c2c4", depthJumpSwitch.MoveUci);
         Assert.Equal(2, gate.ArrowChangesCount);
+    }
+
+    [Fact]
+    public void RejectsShallowerDepthUpdatesAfterInitialDispatch()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero));
+        long gen = 1;
+        var gate = CreateGate(() => gen, minDepth: 10, throttleMs: 40, timeProvider: clock, switchHysteresisCp: 25);
+
+        Assert.True(gate.TryAccept(new CandidateMove("d2d4", 20, false, 0, Depth: 12, MultiPvIndex: 1)).ShouldDisplay);
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+
+        // Stale shallower snapshot (e.g. out-of-order adopt snapshotPv1) must be rejected even with higher cp.
+        Assert.False(gate.TryAccept(new CandidateMove("e2e4", 90, false, 0, Depth: 11, MultiPvIndex: 1)).ShouldDisplay);
+        Assert.False(gate.TryAccept(new CandidateMove("g1f3", 0, IsMate: true, MateIn: 2, Depth: 10, MultiPvIndex: 1)).ShouldDisplay);
+        Assert.Equal(0, gate.ArrowChangesCount);
+
+        // Same or deeper depth still works normally.
+        StreamingArrowDecision deeperSwitch = gate.TryAccept(new CandidateMove("e2e4", 60, false, 0, Depth: 12, MultiPvIndex: 1));
+        Assert.True(deeperSwitch.ShouldDisplay);
+        Assert.Equal("e2e4", deeperSwitch.MoveUci);
+        Assert.Equal(1, gate.ArrowChangesCount);
     }
 
     private static StreamingArrowGate CreateGate(

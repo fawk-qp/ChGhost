@@ -194,6 +194,50 @@ public sealed class GameHistorySessionTests
         Assert.Equal($"position fen {ChessPosition.StandardStartFen}", command);
     }
 
+    [Fact]
+    public void TwoPlyRecovery_HandlesCastlingAndEnPassantAndRejectsAmbiguousUnderpromotionRecapture()
+    {
+        // Castling + reply (6 changed squares) preserves moves history.
+        var castleHistory = new GameHistorySession();
+        ChessPosition pos = Parse(ChessPosition.StandardStartFen);
+        castleHistory.Update(pos.ToFen());
+        foreach (string m in new[] { "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5" })
+        {
+            pos = Apply(pos, m);
+            castleHistory.Update(pos.ToFen());
+        }
+        int castleGen = castleHistory.Generation;
+        ChessPosition afterCastleAndReply = Apply(Apply(pos, "e1g1"), "g8f6");
+        castleHistory.Update(afterCastleAndReply.ToFen());
+        Assert.Equal(castleGen, castleHistory.Generation);
+        Assert.Contains("e1g1 g8f6", castleHistory.BuildPositionCommand(afterCastleAndReply.ToFen()));
+
+        // En passant + reply (5 changed squares) preserves moves history.
+        var epHistory = new GameHistorySession();
+        ChessPosition epPos = Parse(ChessPosition.StandardStartFen);
+        epHistory.Update(epPos.ToFen());
+        foreach (string m in new[] { "e2e4", "g8f6", "e4e5", "d7d5" })
+        {
+            epPos = Apply(epPos, m);
+            epHistory.Update(epPos.ToFen());
+        }
+        int epGen = epHistory.Generation;
+        ChessPosition afterEpAndReply = Apply(Apply(epPos, "e5d6"), "b8c6");
+        epHistory.Update(afterEpAndReply.ToFen());
+        Assert.Equal(epGen, epHistory.Generation);
+        Assert.Contains("e5d6 b8c6", epHistory.BuildPositionCommand(afterEpAndReply.ToFen()));
+
+        // Ambiguous transposition: a7a8q/r/b/n immediately recaptured by Rxa8 produces identical boards.
+        var ambiguousHistory = new GameHistorySession();
+        ChessPosition promoRoot = Parse("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+        ambiguousHistory.Update(promoRoot.ToFen());
+        int promoGen = ambiguousHistory.Generation;
+        ChessPosition afterPromoRecapture = Apply(Apply(promoRoot, "a7a8q"), "b8a8");
+        ambiguousHistory.Update(afterPromoRecapture.ToFen());
+        Assert.Equal(promoGen + 1, ambiguousHistory.Generation);
+        Assert.Empty(ambiguousHistory.Moves);
+    }
+
     private static ChessPosition Parse(string fen)
     {
         Assert.True(ChessPosition.TryParse(fen, out ChessPosition? position));

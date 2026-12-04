@@ -167,6 +167,45 @@ public class StockfishEngineTests
     }
 
     [Fact]
+    public async Task PonderAdopt_DoesNotInvokeOnCompletedCallbackForAdoptedSession()
+    {
+        string? enginePath = FindStockfishExecutable();
+        if (enginePath is null)
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("CHGHOST_REQUIRE_STOCKFISH"), "1", StringComparison.Ordinal))
+                Assert.Fail("CHGHOST_REQUIRE_STOCKFISH=1 is set, but stockfish.exe was not found.");
+            return;
+        }
+
+        const string fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        const string posCmd = "position startpos moves e2e4";
+        await using var engine = new StockfishEngine(enginePath, AppSettings.CreateDefaults(), new TestLogger());
+        await engine.EnsureRunningAsync(CancellationToken.None);
+
+        int completedCallbacks = 0;
+        Assert.True(engine.TryStartPonder(
+            fen,
+            moveTimeMs: 1500,
+            multiPv: 1,
+            posCmd,
+            onCompleted: _ => Interlocked.Increment(ref completedCallbacks),
+            CancellationToken.None));
+        await Task.Delay(120);
+
+        EngineSearchResult result = await engine.SearchOrAdoptPonderAsync(
+            fen,
+            moveTimeMs: 100,
+            multiPv: 1,
+            positionCommand: posCmd,
+            onPvUpdate: null,
+            cancellationToken: CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        await Task.Delay(50);
+        Assert.Equal(EngineSearchOrigin.PonderAdopted, result.Origin);
+        Assert.Equal(0, Volatile.Read(ref completedCallbacks));
+    }
+
+    [Fact]
     public async Task CompletedPonder_ReturnsCompletedPonderHitOriginOnMatchingSearch()
     {
         string? enginePath = FindStockfishExecutable();

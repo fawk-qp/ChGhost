@@ -61,6 +61,26 @@ public static class ChessRules
         return true;
     }
 
+    /// <summary>
+    /// Applies a move already obtained from <see cref="GetLegalMoves"/> without re-enumerating
+    /// pseudo-legal moves, avoiding O(N^2) overhead inside multi-ply search loops.
+    /// </summary>
+    internal static bool TryApplyValidatedMove(ChessPosition position, string uci, out ChessPosition? next)
+    {
+        ArgumentNullException.ThrowIfNull(position);
+        if (!TryApplyPseudoLegalMove(position, uci, out next))
+            return false;
+        if (!IsKingSafe(next!, position.WhiteToMove))
+        {
+            next = null;
+            return false;
+        }
+        return true;
+    }
+
+    internal static (int FromR, int FromC, int ToR, int ToC) DecodeUciSquares(string uci) =>
+        Decode(uci);
+
     public static string GetRepetitionKey(ChessPosition position)
     {
         ArgumentNullException.ThrowIfNull(position);

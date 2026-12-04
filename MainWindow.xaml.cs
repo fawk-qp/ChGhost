@@ -139,6 +139,7 @@ namespace ChGhost
         private string? _lastPonderCandidateReplyMove;
         private readonly StreamingPonderFallback _streamingPonderFallback = new();
         private StartedPonderMeta? _lastStartedPonderMeta;
+        private bool _needsMoveRecalculation;
 
         internal sealed record StartedPonderMeta(
             string PositionCommand,
@@ -353,6 +354,23 @@ namespace ChGhost
         /// обычный не-recovery cache-hit сохраняет контракт pre-hint delay.
         /// Alt+R (forceCalculate) — всегда мгновенно.
         /// </summary>
+        internal static bool ShouldSkipStaticConfirmedFrame(
+            BoardFrameCheckOutcome frameOutcome,
+            string? lastStableFullFen,
+            bool needsMoveRecalculation) =>
+            frameOutcome == BoardFrameCheckOutcome.SkipStaticConfirmed
+            && !string.IsNullOrEmpty(lastStableFullFen)
+            && !needsMoveRecalculation;
+
+        internal static bool ShouldRecalculateUnchangedPosition(
+            bool recoveryJustCompleted,
+            bool needsMoveRecalculation,
+            bool isWaitingForOpponent,
+            string? lastBestMove) =>
+            (recoveryJustCompleted || needsMoveRecalculation)
+            && !isWaitingForOpponent
+            && string.IsNullOrEmpty(lastBestMove);
+
         internal static bool ShouldReplayCachedPacingDelay(
             bool recoveryJustCompleted,
             bool forceCalculate,
@@ -1267,6 +1285,7 @@ namespace ChGhost
             _engine.CancelPonder();
             _speculativePonderCache.Invalidate();
             _lastStartedPonderMeta = null;
+            _needsMoveRecalculation = false;
             _frameChangeDetector.Reset();
             ClearExpectedPostMovePonder();
             CancelHumanDelay();
@@ -1299,6 +1318,7 @@ namespace ChGhost
             _engine.CancelPonder();
             _speculativePonderCache.Invalidate();
             _lastStartedPonderMeta = null;
+            _needsMoveRecalculation = false;
             ClearExpectedPostMovePonder();
             _frameChangeDetector.Reset();
             _streamingPreviewMove = "";
@@ -2236,8 +2256,7 @@ namespace ChGhost
                 });
                 if (IsStale()) return;
 
-                if (frameOutcome == BoardFrameCheckOutcome.SkipStaticConfirmed
-                    && !string.IsNullOrEmpty(_lastStableFullFen))
+                if (ShouldSkipStaticConfirmedFrame(frameOutcome, _lastStableFullFen, _needsMoveRecalculation))
                 {
                     _debugInfo = "";
                     await MaybeUnloadIdleEngineAsync();
@@ -2402,7 +2421,11 @@ namespace ChGhost
 
                 if (tracking.IsUnchanged)
                 {
-                    if (recoveryDecision.RecoveryJustCompleted && !tracking.IsWaitingForOpponent && string.IsNullOrEmpty(_lastBestMove))
+                    if (ShouldRecalculateUnchangedPosition(
+                            recoveryDecision.RecoveryJustCompleted,
+                            _needsMoveRecalculation,
+                            tracking.IsWaitingForOpponent,
+                            _lastBestMove))
                     {
                         tracking = _gameStateTracker.Update(recognition, forceCalculate: true, playAsBlackSnap);
                         shouldLogInvalidKingCount = ShouldLogInvalidKingCount(
@@ -2458,7 +2481,6 @@ namespace ChGhost
                     return;
                 }
 
-                _frameChangeDetector.CommitConfirmedFrame(recognition, _lastBoardVisible);
                 _gameHistory.Update(fullFen);
                 if (_evaluationHistoryGeneration != _gameHistory.Generation)
                 {
@@ -2473,6 +2495,8 @@ namespace ChGhost
 
                 if (tracking.IsWaitingForOpponent)
                 {
+                    _needsMoveRecalculation = false;
+                    _frameChangeDetector.CommitConfirmedFrame(recognition, _lastBoardVisible);
                     ClearDisplayedHintState();
                     StartSpeculativePonderIfEligible();
                     await MaybeUnloadIdleEngineAsync();
@@ -2483,11 +2507,14 @@ namespace ChGhost
 
                 if (!tracking.ShouldCalculateMove)
                 {
+                    _needsMoveRecalculation = false;
+                    _frameChangeDetector.CommitConfirmedFrame(recognition, _lastBoardVisible);
                     await MaybeUnloadIdleEngineAsync();
                     RedrawOverlayIfNeeded(fullFen);
                     return;
                 }
 
+                _needsMoveRecalculation = true;
                 ClearExpectedPostMovePonder();
                 _activeFen = fullFen;
                 ChessPosition? currentPosition = _gameHistory.Current;
@@ -2572,6 +2599,8 @@ namespace ChGhost
                         }
                         catch (OperationCanceledException) when (!_appLifetimeCts.IsCancellationRequested)
                         {
+                            if (_needsMoveRecalculation)
+                                _frameChangeDetector.ResetConfirmed();
                             return;
                         }
                         finally
@@ -2581,7 +2610,11 @@ namespace ChGhost
                             delayCts.Dispose();
                         }
                         if (IsStale() || _activeFen != fullFen || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
+                        {
+                            if (_needsMoveRecalculation)
+                                _frameChangeDetector.ResetConfirmed();
                             return;
+                        }
                         appliedDelayMs = cachedSnapshot.AppliedDelayMs;
                     }
                 }
@@ -2622,7 +2655,9 @@ namespace ChGhost
                         string uci = decision.MoveUci;
                         _ = Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() =>
                         {
-                            if (generationId != Volatile.Read(ref _searchGenerationId)
+                            if (streamingGate.IsFinalized
+                                || !string.IsNullOrEmpty(_lastBestMove)
+                                || generationId != Volatile.Read(ref _searchGenerationId)
                                 || IsStale()
                                 || (!_isRunning && !forceCalculate)
                                 || scanToken.IsCancellationRequested
@@ -2645,82 +2680,94 @@ namespace ChGhost
                         ? ChessRules.GetRepetitionKey(currentPosition)
                         : fullFen;
                     var ponderCacheKey = SpeculativePonderKey.Build(positionCommand, currentRepKey, initialMultiPv, _settings);
+                    string engineBestMove;
+                    string? enginePonderMove;
+                    CandidateMove? rawPv1;
 
-                    if (!forceCalculate
-                        && _settings.PonderEnabled
-                        && _speculativePonderCache.TryTakeMatch(ponderCacheKey, moveTimeMs, out EngineSearchResult? cachedPonder))
+                    try
                     {
-                        fromPonderCache = true;
-                        searchOrigin = EngineSearchOrigin.CompletedPonderHit;
-                        searchResult = cachedPonder!;
-                        _engine.CancelPonder();
-                    }
-                    else
-                    {
-                        _speculativePonderCache.Invalidate();
-                        searchResult = await _engine.SearchOrAdoptPonderAsync(
-                            fullFen,
-                            moveTimeMs,
-                            initialMultiPv,
-                            positionCommand,
-                            HandleStreamPv,
-                            scanToken);
-                        searchOrigin = searchResult.Origin;
-                        if (searchOrigin == EngineSearchOrigin.CompletedPonderHit)
+                        if (!forceCalculate
+                            && _settings.PonderEnabled
+                            && _speculativePonderCache.TryTakeMatch(ponderCacheKey, moveTimeMs, out EngineSearchResult? cachedPonder))
+                        {
                             fromPonderCache = true;
-                    }
-
-                    if (IsStale() || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
-                    {
-                        streamingGate.MarkFinalized();
-                        return;
-                    }
-
-                    candidates = searchResult.Candidates;
-                    string engineBestMove = searchResult.BestMove;
-                    string? enginePonderMove = searchResult.PonderMove;
-                    CandidateMove? rawPv1 = candidates.FirstOrDefault(c => c.MultiPvIndex == 1) ?? candidates.FirstOrDefault();
-
-                    if (rawPv1 is not null && currentPosition is not null)
-                        RecordRawPv1Evaluation(rawPv1, currentPosition.WhiteToMove);
-
-                    if (_settings.LazyAntiDrawMultiPv
-                        && antiDrawActive
-                        && currentPosition is not null
-                        && AntiDrawMoveSelector.ShouldExpandToAntiDrawMultiPv(
-                            rawPv1,
-                            currentPosition,
-                            _gameHistory,
-                            initialMultiPv,
-                            targetAntiDrawMultiPv))
-                    {
-                        int expandMoveTimeMs = Math.Clamp(moveTimeMs / 2, 50, 250);
-                        EngineSearchResult expanded = await _engine.SearchAsync(
-                            fullFen,
-                            expandMoveTimeMs,
-                            targetAntiDrawMultiPv,
-                            scanToken,
-                            positionCommand,
-                            HandleStreamPv);
+                            searchOrigin = EngineSearchOrigin.CompletedPonderHit;
+                            searchResult = cachedPonder!;
+                            _engine.CancelPonder();
+                        }
+                        else
+                        {
+                            _speculativePonderCache.Invalidate();
+                            searchResult = await _engine.SearchOrAdoptPonderAsync(
+                                fullFen,
+                                moveTimeMs,
+                                initialMultiPv,
+                                positionCommand,
+                                HandleStreamPv,
+                                scanToken);
+                            searchOrigin = searchResult.Origin;
+                            if (searchOrigin == EngineSearchOrigin.CompletedPonderHit)
+                                fromPonderCache = true;
+                        }
 
                         if (IsStale() || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
                         {
-                            streamingGate.MarkFinalized();
+                            if (_needsMoveRecalculation)
+                                _frameChangeDetector.ResetConfirmed();
                             return;
                         }
 
-                        if (expanded.Candidates.Count > 0)
+                        candidates = searchResult.Candidates;
+                        engineBestMove = searchResult.BestMove;
+                        enginePonderMove = searchResult.PonderMove;
+                        rawPv1 = candidates.FirstOrDefault(c => c.MultiPvIndex == 1) ?? candidates.FirstOrDefault();
+
+                        if (rawPv1 is not null && currentPosition is not null)
+                            RecordRawPv1Evaluation(rawPv1, currentPosition.WhiteToMove);
+
+                        if (_settings.LazyAntiDrawMultiPv
+                            && antiDrawActive
+                            && currentPosition is not null
+                            && AntiDrawMoveSelector.ShouldExpandToAntiDrawMultiPv(
+                                rawPv1,
+                                currentPosition,
+                                _gameHistory,
+                                initialMultiPv,
+                                targetAntiDrawMultiPv))
                         {
-                            searchResult = expanded;
-                            candidates = expanded.Candidates;
-                            engineBestMove = expanded.BestMove;
-                            enginePonderMove = expanded.PonderMove;
-                            rawPv1 = candidates.FirstOrDefault(c => c.MultiPvIndex == 1) ?? candidates.FirstOrDefault();
+                            int expandMoveTimeMs = Math.Clamp(moveTimeMs / 2, 50, 250);
+                            EngineSearchResult expanded = await _engine.SearchAsync(
+                                fullFen,
+                                expandMoveTimeMs,
+                                targetAntiDrawMultiPv,
+                                scanToken,
+                                positionCommand,
+                                HandleStreamPv);
+
+                            if (IsStale() || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
+                            {
+                                if (_needsMoveRecalculation)
+                                    _frameChangeDetector.ResetConfirmed();
+                                return;
+                            }
+
+                            if (expanded.Candidates.Count > 0)
+                            {
+                                searchResult = expanded;
+                                candidates = expanded.Candidates;
+                                engineBestMove = expanded.BestMove;
+                                enginePonderMove = expanded.PonderMove;
+                                rawPv1 = candidates.FirstOrDefault(c => c.MultiPvIndex == 1) ?? candidates.FirstOrDefault();
+                            }
                         }
+
+                        sfStopwatch.Stop();
+                    }
+                    finally
+                    {
+                        streamingGate.MarkFinalized();
                     }
 
-                    sfStopwatch.Stop();
-                    streamingGate.MarkFinalized();
                     pvCount = candidates.Count;
 
                     if (rawPv1 is not null && !useMultiPv)
@@ -2783,6 +2830,8 @@ namespace ChGhost
                                 }
                                 catch (OperationCanceledException) when (!_appLifetimeCts.IsCancellationRequested)
                                 {
+                                    if (_needsMoveRecalculation)
+                                        _frameChangeDetector.ResetConfirmed();
                                     return;
                                 }
                                 finally
@@ -2792,7 +2841,11 @@ namespace ChGhost
                                     delayCts.Dispose();
                                 }
                                 if (IsStale() || _activeFen != fullFen || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
+                                {
+                                    if (_needsMoveRecalculation)
+                                        _frameChangeDetector.ResetConfirmed();
                                     return;
+                                }
                                 appliedDelayMs = rec.RecommendedDelayMs;
                             }
                         }
@@ -2840,8 +2893,14 @@ namespace ChGhost
                 }
 
                 if (IsStale() || (!_isRunning && !forceCalculate) || scanToken.IsCancellationRequested)
+                {
+                    if (_needsMoveRecalculation)
+                        _frameChangeDetector.ResetConfirmed();
                     return;
+                }
 
+                _needsMoveRecalculation = false;
+                _frameChangeDetector.CommitConfirmedFrame(recognition, _lastBoardVisible);
                 _streamingPreviewMove = "";
                 _streamingPreviewIsCastling = false;
 
@@ -2860,12 +2919,20 @@ namespace ChGhost
             }
             catch (OperationCanceledException) when (_appLifetimeCts.IsCancellationRequested || (_scanCts?.IsCancellationRequested ?? false))
             {
+                if (_needsMoveRecalculation)
+                    _frameChangeDetector.ResetConfirmed();
                 _logger.Info("Board scan cancelled.");
             }
             catch (Exception ex)
             {
+                bool enginePresent = File.Exists(_enginePath);
+                if (!enginePresent)
+                    _needsMoveRecalculation = false;
+                else if (_needsMoveRecalculation)
+                    _frameChangeDetector.ResetConfirmed();
+
                 _logger.Error($"Board scan or Stockfish operation failed. fen={_activeFen ?? "-"}", ex);
-                _debugInfo = File.Exists(_enginePath)
+                _debugInfo = enginePresent
                     ? $"Ошибка движка: {ex.Message}"
                     : $"Не найден {_settings.EngineExecutablePath} рядом с ChGhost.exe.";
                 UpdateUI(_debugInfo);

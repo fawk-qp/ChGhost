@@ -108,6 +108,39 @@ public sealed class BoardFrameChangeDetectorTests
     }
 
     [Fact]
+    public void ResetConfirmedPreventsStaticSkipUntilNextCommitAndRetryGateGuardsUnfinishedSearch()
+    {
+        var detector = new BoardFrameChangeDetector();
+        using Bitmap board = CreateCheckerboardBitmap(256, PixelFormat.Format24bppRgb);
+        BoardRecognitionResult confirmed = CreateDummyResult("start");
+
+        detector.Inspect(board, playAsBlack: false, hasPendingTransition: false, forceRecognize: false);
+        detector.CommitConfirmedFrame(confirmed, boardVisible: true);
+        Assert.Equal(
+            BoardFrameCheckOutcome.SkipStaticConfirmed,
+            detector.Inspect(board, playAsBlack: false, hasPendingTransition: false, forceRecognize: false).Outcome);
+
+        // Simulates engine failure/early exit: ResetConfirmed forces RunRecognizer on next identical tick.
+        detector.ResetConfirmed();
+        Assert.Equal(
+            BoardFrameCheckOutcome.RunRecognizer,
+            detector.Inspect(board, playAsBlack: false, hasPendingTransition: false, forceRecognize: false).Outcome);
+
+        // Subsequent successful commit restores static skip.
+        detector.CommitConfirmedFrame(confirmed, boardVisible: true);
+        Assert.Equal(
+            BoardFrameCheckOutcome.SkipStaticConfirmed,
+            detector.Inspect(board, playAsBlack: false, hasPendingTransition: false, forceRecognize: false).Outcome);
+
+        Assert.False(MainWindow.ShouldSkipStaticConfirmedFrame(BoardFrameCheckOutcome.SkipStaticConfirmed, "fen", needsMoveRecalculation: true));
+        Assert.True(MainWindow.ShouldSkipStaticConfirmedFrame(BoardFrameCheckOutcome.SkipStaticConfirmed, "fen", needsMoveRecalculation: false));
+
+        Assert.True(MainWindow.ShouldRecalculateUnchangedPosition(recoveryJustCompleted: false, needsMoveRecalculation: true, isWaitingForOpponent: false, lastBestMove: ""));
+        Assert.False(MainWindow.ShouldRecalculateUnchangedPosition(recoveryJustCompleted: false, needsMoveRecalculation: true, isWaitingForOpponent: false, lastBestMove: "e2e4"));
+        Assert.False(MainWindow.ShouldRecalculateUnchangedPosition(recoveryJustCompleted: false, needsMoveRecalculation: true, isWaitingForOpponent: true, lastBestMove: ""));
+    }
+
+    [Fact]
     public void PendingTransitionReusesCrispPendingFrameAndRejectsBlurryPendingFrame()
     {
         var detector = new BoardFrameChangeDetector();

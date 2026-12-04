@@ -305,6 +305,45 @@ public class ChessHistoryTrackerTests
         Assert.Null(midgameStart.WhiteToMove);
     }
 
+    [Fact]
+    public void TwoPlyRecovery_HandlesCastlingPlusReplyAndEnPassantPlusReply()
+    {
+        // Castling (4 squares) + immediate reply (2 squares) = 6 changed squares.
+        var castleTracker = new ChessHistoryTracker();
+        char[,] g = StartGrid();
+        castleTracker.Update(g);
+        g = Move(g, 6, 4, 4, 4); castleTracker.Update(g); // 1. e4
+        g = Move(g, 1, 4, 3, 4); castleTracker.Update(g); // 1... e5
+        g = Move(g, 7, 6, 5, 5); castleTracker.Update(g); // 2. Nf3
+        g = Move(g, 0, 1, 2, 2); castleTracker.Update(g); // 2... Nc6
+        g = Move(g, 7, 5, 4, 2); castleTracker.Update(g); // 3. Bc4
+        g = Move(g, 0, 5, 3, 2); castleTracker.Update(g); // 3... Bc5
+
+        char[,] afterCastleAndReply = Move(Move(Move(g, 7, 4, 7, 6), 7, 7, 7, 5), 0, 6, 2, 5); // 4. O-O Nf6
+        ChessHistorySnapshot castleSnap = castleTracker.Update(afterCastleAndReply);
+        Assert.Equal(HistoryConfidence.Tracked, castleSnap.Confidence);
+        Assert.Equal("kq", castleSnap.CastlingFen);
+        Assert.Equal(5, castleSnap.FullmoveNumber);
+        Assert.True(castleSnap.WhiteToMove);
+
+        // En passant (3 squares) + immediate reply (2 squares) = 5 changed squares.
+        var epTracker = new ChessHistoryTracker();
+        char[,] ep = StartGrid();
+        epTracker.Update(ep);
+        ep = Move(ep, 6, 4, 4, 4); epTracker.Update(ep); // 1. e4
+        ep = Move(ep, 0, 6, 2, 5); epTracker.Update(ep); // 1... Nf6
+        ep = Move(ep, 4, 4, 3, 4); epTracker.Update(ep); // 2. e5
+        ep = Move(ep, 1, 3, 3, 3); epTracker.Update(ep); // 2... d5
+
+        char[,] afterEpAndReply = Move(EnPassantCapture(ep, 3, 4, 2, 3, 3, 3), 0, 1, 2, 2); // 3. exd6 Nc6
+        ChessHistorySnapshot epSnap = epTracker.Update(afterEpAndReply);
+        Assert.Equal(HistoryConfidence.Tracked, epSnap.Confidence);
+        Assert.Equal("-", epSnap.EnPassantTarget);
+        Assert.Equal(1, epSnap.HalfmoveClock);
+        Assert.Equal(4, epSnap.FullmoveNumber);
+        Assert.True(epSnap.WhiteToMove);
+    }
+
     private static char[,] CastlingGrid() => Grid(
         (7, 4, 'K'), (7, 0, 'R'), (7, 7, 'R'),
         (0, 4, 'k'), (0, 0, 'r'), (0, 7, 'r'));

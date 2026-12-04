@@ -449,14 +449,23 @@ public sealed class ChessHistoryTracker
         ChessPosition? matched = null;
         foreach (string firstMove in ChessRules.GetLegalMoves(currentPos))
         {
-            if (!ChessRules.TryApplyMove(currentPos, firstMove, out ChessPosition? mid))
+            if (!ChessRules.TryApplyValidatedMove(currentPos, firstMove, out ChessPosition? mid))
                 continue;
-            if (CountDiffSquares(mid!.Grid, targetGrid) > 4)
+            int midDiff = CountDiffSquares(mid!.Grid, targetGrid);
+            if (midDiff is < 2 or > 4)
                 continue;
 
             foreach (string secondMove in ChessRules.GetLegalMoves(mid))
             {
-                if (!ChessRules.TryApplyMove(mid, secondMove, out ChessPosition? after))
+                (int fromR, int fromC, int toR, int toC) = ChessRules.DecodeUciSquares(secondMove);
+                if (mid.Grid[fromR, fromC] == targetGrid[fromR, fromC]
+                    || mid.Grid[toR, toC] == targetGrid[toR, toC]
+                    || targetGrid[fromR, fromC] != '1')
+                {
+                    continue;
+                }
+
+                if (!ChessRules.TryApplyValidatedMove(mid, secondMove, out ChessPosition? after))
                     continue;
                 if (!GridsEqual(after!.Grid, targetGrid))
                     continue;
