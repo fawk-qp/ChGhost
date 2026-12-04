@@ -2240,7 +2240,7 @@ namespace ChGhost
             return true;
         }
 
-        private static bool HasValidKingCount(char[,] grid)
+        internal static bool HasValidKingCount(char[,] grid)
         {
             int whiteKings = 0;
             int blackKings = 0;
@@ -2387,6 +2387,9 @@ namespace ChGhost
 
                 if (ShouldSkipStaticConfirmedFrame(frameOutcome, _lastStableFullFen, _needsMoveRecalculation))
                 {
+                    _stabilityGuard.ReportValidPosition();
+                    _lastIllegalFen = "";
+                    _lastInvalidKingCount = null;
                     _debugInfo = "";
                     await MaybeUnloadIdleEngineAsync();
                     RedrawOverlayIfNeeded(_lastStableFullFen);
@@ -2442,11 +2445,12 @@ namespace ChGhost
                     if (confDecision.IsLowConfidence)
                     {
                         _gameStateTracker.ResetPendingTransition();
-                        _frameChangeDetector.ResetConfirmed();
                         _frameChangeDetector.ResetPending();
+                        InvalidPositionDecision grace = _stabilityGuard.EvaluateInvalidPositionGrace(bypassGrace: forceCalculate);
                         _logger.Warn($"[VISION] Low ONNX confidence: mean={recognition.MeanConfidence:F3}, min={recognition.MinConfidence:F3} (< {ScanStabilityGuard.DefaultMinConfidenceThreshold:F2}); skipping frame.");
-                        if (confDecision.ShowStyleWarning)
+                        if (confDecision.ShowStyleWarning && !grace.ShouldSuppressError)
                         {
+                            _frameChangeDetector.ResetConfirmed();
                             ClearDisplayedHintAndOverlay();
                             UpdateUI(IsOnnxModelFileAvailable()
                                 ? "Низкая уверенность ONNX · проверьте доску и перекрытия"
@@ -2508,8 +2512,10 @@ namespace ChGhost
                 TrackingUpdate tracking = _gameStateTracker.Update(recognition, forceCalculate, playAsBlackSnap);
                 if (tracking.IsDebounced)
                 {
-                    if (frameOutcome == BoardFrameCheckOutcome.RunRecognizer)
+                    if (frameOutcome == BoardFrameCheckOutcome.RunRecognizer && hasValidKings)
                         _frameChangeDetector.CommitPendingFrame(recognition, _lastBoardVisible);
+                    else
+                        _frameChangeDetector.ResetPending();
                     await MaybeUnloadIdleEngineAsync();
                     return;
                 }
@@ -2520,31 +2526,27 @@ namespace ChGhost
                     ref _lastInvalidKingCount);
                 if (!tracking.IsValid)
                 {
-                    _frameChangeDetector.ResetConfirmed();
-                    _frameChangeDetector.ResetPending();
                     if (shouldLogInvalidKingCount)
                         _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
-                    _debugInfo = "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.";
-                    ClearDisplayedHintAndOverlay();
-                    await MaybeUnloadIdleEngineAsync();
-                    UpdateUI();
+                    await HandleInvalidPositionFrameAsync(
+                        "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.",
+                        useCustomStatus: false,
+                        bypassGrace: forceCalculate);
                     return;
                 }
 
                 string fullFen = BuildFullFen(tracking, playAsBlackSnap);
                 if (tracking.IsIllegalPosition)
                 {
-                    _frameChangeDetector.ResetConfirmed();
-                    _frameChangeDetector.ResetPending();
                     if (fullFen != _lastIllegalFen)
                     {
                         _logger.Info($"[SKIP] Illegal FEN: {tracking.IllegalReason} | fen={fullFen}");
                         _lastIllegalFen = fullFen;
                     }
-                    _debugInfo = $"Нелегальная позиция: {tracking.IllegalReason}";
-                    ClearDisplayedHintAndOverlay();
-                    await MaybeUnloadIdleEngineAsync();
-                    UpdateUI(_debugInfo);
+                    await HandleInvalidPositionFrameAsync(
+                        $"Нелегальная позиция: {tracking.IllegalReason}",
+                        useCustomStatus: true,
+                        bypassGrace: forceCalculate);
                     return;
                 }
 
@@ -2563,20 +2565,28 @@ namespace ChGhost
                             ref _lastInvalidKingCount);
                         if (!tracking.IsValid)
                         {
-                            _frameChangeDetector.ResetConfirmed();
-                            _frameChangeDetector.ResetPending();
                             if (shouldLogInvalidKingCount)
                                 _logger.Warn($"Invalid king count: white={tracking.WhiteKings}, black={tracking.BlackKings}");
-                            _debugInfo = "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.";
-                            ClearDisplayedHintAndOverlay();
-                            await MaybeUnloadIdleEngineAsync();
-                            UpdateUI();
+                            await HandleInvalidPositionFrameAsync(
+                                "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.",
+                                useCustomStatus: false,
+                                bypassGrace: forceCalculate);
                             return;
                         }
                         fullFen = BuildFullFen(tracking, playAsBlackSnap);
                     }
                     else
                     {
+                        if (!HasValidKingCount(tracking.Grid))
+                        {
+                            await HandleInvalidPositionFrameAsync(
+                                "Не удалось распознать оба короля. Нажмите Alt+3 для пересчёта.",
+                                useCustomStatus: false,
+                                bypassGrace: forceCalculate);
+                            return;
+                        }
+                        _stabilityGuard.ReportValidPosition();
+                        _lastIllegalFen = "";
                         _currentGrid = tracking.Grid;
                         _debugInfo = "";
                         _lastStableFullFen = fullFen;
@@ -2594,22 +2604,22 @@ namespace ChGhost
                 var (isLegal, illegalReason) = ValidateTrackingBeforeCommit(tracking, playAsBlackSnap);
                 if (!isLegal)
                 {
-                    _frameChangeDetector.ResetConfirmed();
-                    _frameChangeDetector.ResetPending();
-                    if (forceCalculate)
-                        _gameStateTracker.Reset();
                     if (fullFen != _lastIllegalFen)
                     {
                         _logger.Info($"[SKIP] Illegal FEN: {illegalReason} | fen={fullFen}");
                         _lastIllegalFen = fullFen;
                     }
-                    _debugInfo = $"Нелегальная позиция: {illegalReason}";
-                    ClearDisplayedHintAndOverlay();
-                    await MaybeUnloadIdleEngineAsync();
-                    UpdateUI(_debugInfo);
+                    await HandleInvalidPositionFrameAsync(
+                        $"Нелегальная позиция: {illegalReason}",
+                        useCustomStatus: true,
+                        bypassGrace: forceCalculate,
+                        resetTrackerOnBypass: true);
                     return;
                 }
 
+                _stabilityGuard.ReportValidPosition();
+                _lastIllegalFen = "";
+                _lastInvalidKingCount = null;
                 _gameHistory.Update(fullFen);
                 if (_evaluationHistoryGeneration != _gameHistory.Generation)
                 {
@@ -3092,6 +3102,29 @@ namespace ChGhost
                 }
             }
         }
+        private async Task HandleInvalidPositionFrameAsync(
+            string debugMessage,
+            bool useCustomStatus,
+            bool bypassGrace,
+            bool resetTrackerOnBypass = false)
+        {
+            _frameChangeDetector.ResetPending();
+            InvalidPositionDecision grace = _stabilityGuard.EvaluateInvalidPositionGrace(bypassGrace);
+            if (grace.ShouldSuppressError)
+            {
+                await MaybeUnloadIdleEngineAsync();
+                return;
+            }
+
+            _frameChangeDetector.ResetConfirmed();
+            if (resetTrackerOnBypass && bypassGrace)
+                _gameStateTracker.Reset();
+            _debugInfo = debugMessage;
+            ClearDisplayedHintAndOverlay();
+            await MaybeUnloadIdleEngineAsync();
+            UpdateUI(useCustomStatus ? _debugInfo : null);
+        }
+
         private void ScheduleRescanSync(bool forceCalculate)
         {
             if (_shutdownStarted)
@@ -3327,7 +3360,7 @@ namespace ChGhost
         private void RedrawOverlay(string? fullFen = null)
         {
             ClearGraphics();
-            if (_showDebugOverlay && _currentGrid != null)
+            if (_showDebugOverlay && _currentGrid != null && HasValidKingCount(_currentGrid))
             {
                 DrawXRayLabels(_currentGrid);
             }
@@ -3363,7 +3396,7 @@ namespace ChGhost
 
         private void DrawXRayLabels(char[,] grid)
         {
-            if (!HasValidBoardBounds()) return;
+            if (!HasValidBoardBounds() || !HasValidKingCount(grid)) return;
 
             System.Windows.Rect board = GetBoardDipRect();
             double cellW = board.Width / 8.0;

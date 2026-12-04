@@ -16,6 +16,10 @@ public readonly record struct ConfidenceDecision(
     bool ShowStyleWarning,
     int ConsecutiveLowCount);
 
+public readonly record struct InvalidPositionDecision(
+    bool ShouldSuppressError,
+    TimeSpan GraceElapsed);
+
 public sealed class ScanStabilityGuard
 {
     public const int RecoveryCooldownMs = 250;
@@ -23,8 +27,10 @@ public sealed class ScanStabilityGuard
     public const int RequiredAutoFlipFrames = 2;
     public const double DefaultMinConfidenceThreshold = 0.72;
     public const int LowConfidenceStatusThreshold = 3;
+    public static readonly TimeSpan DefaultInvalidPositionGracePeriod = TimeSpan.FromMilliseconds(700);
 
     private readonly TimeProvider _timeProvider;
+    private readonly TimeSpan _invalidPositionGracePeriod;
     private bool _isOccluded;
     private DateTimeOffset? _recoveryCooldownUntil;
     private bool _needsOnnxCacheInvalidation;
@@ -36,14 +42,23 @@ public sealed class ScanStabilityGuard
     private int _pendingFlipStreak;
 
     private int _consecutiveLowConfidenceCount;
+    private bool _hasValidPosition;
+    private DateTimeOffset? _invalidPositionFirstSeenUtc;
 
-    public ScanStabilityGuard(TimeProvider? timeProvider = null)
+    public ScanStabilityGuard(
+        TimeProvider? timeProvider = null,
+        TimeSpan? invalidPositionGracePeriod = null)
     {
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _invalidPositionGracePeriod = invalidPositionGracePeriod.HasValue && invalidPositionGracePeriod.Value >= TimeSpan.Zero
+            ? invalidPositionGracePeriod.Value
+            : DefaultInvalidPositionGracePeriod;
     }
 
     public bool IsOccluded => _isOccluded;
     public bool IsAwaitingRecoveryConfirmation => _awaitingRecoveryConfirmation;
+    public bool HasValidPosition => _hasValidPosition;
+    public TimeSpan InvalidPositionGracePeriod => _invalidPositionGracePeriod;
 
     public void Reset()
     {
@@ -56,6 +71,43 @@ public sealed class ScanStabilityGuard
         _pendingFlipTarget = null;
         _pendingFlipStreak = 0;
         _consecutiveLowConfidenceCount = 0;
+        _hasValidPosition = false;
+        _invalidPositionFirstSeenUtc = null;
+    }
+
+    /// <summary>
+    /// Marks that a legal, validated board position has been observed and resets
+    /// any active transient invalid-position grace timer.
+    /// </summary>
+    public void ReportValidPosition()
+    {
+        _hasValidPosition = true;
+        _invalidPositionFirstSeenUtc = null;
+    }
+
+    /// <summary>
+    /// Evaluates whether a transient invalid/illegal frame (such as missing/extra kings
+    /// or illegal material during a promotion picker modal) should be suppressed within
+    /// the grace window instead of flashing an error in the HUD and clearing the overlay.
+    /// </summary>
+    public InvalidPositionDecision EvaluateInvalidPositionGrace(bool bypassGrace = false)
+    {
+        if (bypassGrace || !_hasValidPosition || _invalidPositionGracePeriod <= TimeSpan.Zero)
+        {
+            _invalidPositionFirstSeenUtc = null;
+            return new InvalidPositionDecision(ShouldSuppressError: false, GraceElapsed: TimeSpan.Zero);
+        }
+
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        if (!_invalidPositionFirstSeenUtc.HasValue)
+        {
+            _invalidPositionFirstSeenUtc = now;
+            return new InvalidPositionDecision(ShouldSuppressError: true, GraceElapsed: TimeSpan.Zero);
+        }
+
+        TimeSpan elapsed = now - _invalidPositionFirstSeenUtc.Value;
+        bool shouldSuppress = elapsed < _invalidPositionGracePeriod;
+        return new InvalidPositionDecision(ShouldSuppressError: shouldSuppress, GraceElapsed: elapsed);
     }
 
     public void ResetAutoFlip()
@@ -230,6 +282,8 @@ public sealed class ScanStabilityGuard
         _lastRecoveryRawFen = null;
         _recoveryMatchCount = 0;
         _consecutiveLowConfidenceCount = 0;
+        _hasValidPosition = false;
+        _invalidPositionFirstSeenUtc = null;
         ResetAutoFlip();
     }
 }

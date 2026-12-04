@@ -173,8 +173,9 @@ public sealed class GameStateTracker
                 stableGrid[7, c] = BestPieceFromScores(recognition.ClassScores, 7, c, isWhite: false, allowPawn: false, allowKing: true);
         }
 
-        EnforceKingConstraint(stableGrid, recognition.ClassScores, isWhite: true, tracked.LockedWhiteKing);
-        EnforceKingConstraint(stableGrid, recognition.ClassScores, isWhite: false, tracked.LockedBlackKing);
+        bool allowKingRestoration = _confirmedGrid == null || forceCalculate;
+        EnforceKingConstraint(stableGrid, recognition.ClassScores, isWhite: true, tracked.LockedWhiteKing, allowKingRestoration);
+        EnforceKingConstraint(stableGrid, recognition.ClassScores, isWhite: false, tracked.LockedBlackKing, allowKingRestoration);
         EnforcePawnCap(stableGrid, recognition.ClassScores, isWhite: true);
         EnforcePawnCap(stableGrid, recognition.ClassScores, isWhite: false);
 
@@ -267,6 +268,23 @@ public sealed class GameStateTracker
 
         if (!forceCalculate)
         {
+            if (_confirmedGrid != null
+                && (CountPieceTypeGrowth(_confirmedGrid, stableGrid, isWhite: true) >= 2
+                    || CountPieceTypeGrowth(_confirmedGrid, stableGrid, isWhite: false) >= 2))
+            {
+                return new TrackingUpdate
+                {
+                    Grid = stableGrid,
+                    StableFen = stableFen,
+                    CastlingRights = castlingRights,
+                    IsValid = true,
+                    IsIllegalPosition = true,
+                    IllegalReason = "Одновременное появление нескольких фигур одного цвета.",
+                    WhiteKings = whiteKings,
+                    BlackKings = blackKings
+                };
+            }
+
             bool whiteToMoveAfterTransition = waitingForOpponent ? playAsBlack : !playAsBlack;
             var (isLegal, illegalReason) = FenLegalityValidator.Validate(stableGrid, whiteToMoveAfterTransition);
             if (!isLegal)
@@ -491,22 +509,43 @@ public sealed class GameStateTracker
     private static bool HasImpossibleMaterialGrowthForSide(char[,] previousGrid, char[,] candidateGrid, bool isWhite)
     {
         char pawn = isWhite ? 'P' : 'p';
-        if (CountPiece(candidateGrid, pawn) > CountPiece(previousGrid, pawn))
+        int prevPawns = CountPiece(previousGrid, pawn);
+        int candPawns = CountPiece(candidateGrid, pawn);
+        if (candPawns > prevPawns)
             return true;
 
+        int totalPieceTypeGrowth = CountPieceTypeGrowth(previousGrid, candidateGrid, isWhite);
+        if (totalPieceTypeGrowth == 0)
+            return false;
+
         int prePromotionRow = isWhite ? 1 : 6;
+        bool hasPrePromotionPawn = false;
         for (int c = 0; c < 8; c++)
         {
             if (previousGrid[prePromotionRow, c] == pawn)
-                return false;
+            {
+                hasPrePromotionPawn = true;
+                break;
+            }
         }
 
+        if (!hasPrePromotionPawn)
+            return true;
+
+        // With a pawn on the 7th rank, a legal promotion consumes a pawn and adds at most one promoted piece.
+        return totalPieceTypeGrowth > 1 || candPawns >= prevPawns;
+    }
+
+    private static int CountPieceTypeGrowth(char[,] previousGrid, char[,] candidateGrid, bool isWhite)
+    {
+        int totalPieceTypeGrowth = 0;
         foreach (char piece in isWhite ? "QRBN" : "qrbn")
         {
-            if (CountPiece(candidateGrid, piece) > CountPiece(previousGrid, piece))
-                return true;
+            int diff = CountPiece(candidateGrid, piece) - CountPiece(previousGrid, piece);
+            if (diff > 0)
+                totalPieceTypeGrowth += diff;
         }
-        return false;
+        return totalPieceTypeGrowth;
     }
 
     private static int CountPiece(char[,] grid, char piece)
@@ -520,7 +559,12 @@ public sealed class GameStateTracker
         return count;
     }
 
-    private static void EnforceKingConstraint(char[,] grid, double[,,] scores, bool isWhite, Square? lockedKing)
+    private static void EnforceKingConstraint(
+        char[,] grid,
+        double[,,] scores,
+        bool isWhite,
+        Square? lockedKing,
+        bool allowKingRestoration)
     {
         char kingChar = isWhite ? 'K' : 'k';
         int offset = isWhite ? 1 : 7;
@@ -570,7 +614,7 @@ public sealed class GameStateTracker
 
         if (kings.Count == 0)
         {
-            if (sameColor.Count > 0)
+            if (allowKingRestoration && sameColor.Count > 0)
             {
                 var bestSame = sameColor.OrderByDescending(x => x.KingScore).First();
                 grid[bestSame.Row, bestSame.Col] = kingChar;

@@ -393,6 +393,34 @@ public class HotkeyAndRecognizerModeTests
         Assert.Equal("Consolas", MainWindow.XRayFontFamily.Source);
     }
 
+    [Fact]
+    public void HasValidKingCount_RejectsMissingOrExtraKings()
+    {
+        static char[,] EmptyBoard()
+        {
+            var g = new char[8, 8];
+            for (int r = 0; r < 8; r++)
+                for (int c = 0; c < 8; c++)
+                    g[r, c] = '1';
+            return g;
+        }
+
+        char[,] valid = EmptyBoard();
+        valid[7, 4] = 'K';
+        valid[0, 4] = 'k';
+        Assert.True(MainWindow.HasValidKingCount(valid));
+
+        char[,] missingWhite = EmptyBoard();
+        missingWhite[0, 4] = 'k';
+        Assert.False(MainWindow.HasValidKingCount(missingWhite));
+
+        char[,] extraBlack = EmptyBoard();
+        extraBlack[7, 4] = 'K';
+        extraBlack[0, 4] = 'k';
+        extraBlack[1, 4] = 'k';
+        Assert.False(MainWindow.HasValidKingCount(extraBlack));
+    }
+
     private static string? FindTinyModel()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);

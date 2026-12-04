@@ -174,6 +174,85 @@ public class ScanStabilityGuardTests
         Assert.Equal(0, recovered.ConsecutiveLowCount);
     }
 
+    [Fact]
+    public void InvalidPositionGrace_SuppressesWithinWindowAndShowsAfterExpiration()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 18, 0, 0, TimeSpan.Zero));
+        var guard = new ScanStabilityGuard(clock);
+
+        // Before any valid position has been seen, invalid frames report immediately.
+        Assert.False(guard.HasValidPosition);
+        Assert.False(guard.EvaluateInvalidPositionGrace().ShouldSuppressError);
+
+        guard.ReportValidPosition();
+        Assert.True(guard.HasValidPosition);
+
+        // First invalid frame starts the grace window (~700ms) and suppresses the HUD/overlay glitch.
+        InvalidPositionDecision t0 = guard.EvaluateInvalidPositionGrace();
+        Assert.True(t0.ShouldSuppressError);
+        Assert.Equal(TimeSpan.Zero, t0.GraceElapsed);
+
+        clock.Advance(TimeSpan.FromMilliseconds(350));
+        InvalidPositionDecision t350 = guard.EvaluateInvalidPositionGrace();
+        Assert.True(t350.ShouldSuppressError);
+        Assert.Equal(TimeSpan.FromMilliseconds(350), t350.GraceElapsed);
+
+        clock.Advance(TimeSpan.FromMilliseconds(349));
+        InvalidPositionDecision t699 = guard.EvaluateInvalidPositionGrace();
+        Assert.True(t699.ShouldSuppressError);
+
+        // At >= 700ms the error is genuinely persistent and surfaces.
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        InvalidPositionDecision t700 = guard.EvaluateInvalidPositionGrace();
+        Assert.False(t700.ShouldSuppressError);
+        Assert.Equal(TimeSpan.FromMilliseconds(700), t700.GraceElapsed);
+    }
+
+    [Fact]
+    public void InvalidPositionGrace_ValidFrameImmediatelyResetsTimer()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 18, 0, 0, TimeSpan.Zero));
+        var guard = new ScanStabilityGuard(clock);
+        guard.ReportValidPosition();
+
+        // Enter grace and advance 500ms.
+        Assert.True(guard.EvaluateInvalidPositionGrace().ShouldSuppressError);
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        Assert.True(guard.EvaluateInvalidPositionGrace().ShouldSuppressError);
+
+        // Valid frame returns -> grace counter resets immediately.
+        guard.ReportValidPosition();
+
+        // Next invalid frame gets a fresh full 700ms grace window.
+        clock.Advance(TimeSpan.FromMilliseconds(50));
+        InvalidPositionDecision freshStart = guard.EvaluateInvalidPositionGrace();
+        Assert.True(freshStart.ShouldSuppressError);
+        Assert.Equal(TimeSpan.Zero, freshStart.GraceElapsed);
+
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        Assert.True(guard.EvaluateInvalidPositionGrace().ShouldSuppressError);
+
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+        Assert.False(guard.EvaluateInvalidPositionGrace().ShouldSuppressError);
+    }
+
+    [Fact]
+    public void InvalidPositionGrace_BypassAndOcclusionBehaveCleanly()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 18, 0, 0, TimeSpan.Zero));
+        var guard = new ScanStabilityGuard(clock);
+        guard.ReportValidPosition();
+
+        // Explicit rescan bypasses grace immediately.
+        Assert.False(guard.EvaluateInvalidPositionGrace(bypassGrace: true).ShouldSuppressError);
+
+        // Occlusion clears prior valid position state until recovery completes.
+        guard.ReportValidPosition();
+        guard.BeginScanCheck(isOccludedNow: true);
+        Assert.False(guard.HasValidPosition);
+        Assert.False(guard.EvaluateInvalidPositionGrace().ShouldSuppressError);
+    }
+
     private sealed class TestTimeProvider : TimeProvider
     {
         private DateTimeOffset _utcNow;

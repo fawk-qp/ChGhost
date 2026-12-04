@@ -924,6 +924,109 @@ public class GameStateTrackerTests
         Assert.Equal('R', fifth.Grid[4, 3]);
     }
 
+    [Fact]
+    public void PromotionModalWithObscuredKingDoesNotFabricatePhantomKingOrCorruptHistory()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 18, 0, 0, TimeSpan.Zero));
+        var tracker = new GameStateTracker(
+            clock,
+            GameStateTracker.GetRequiredStableFrames(isBlitzMode: true),
+            GameStateTracker.GetMinTransitionDwell(isBlitzMode: true));
+        var history = new GameHistorySession();
+
+        // Pre-promotion position: White K on e6 (2,4), P on e7 (1,4); Black k on h8 (0,7).
+        char[,] prePromo = Board((2, 4, 'K'), (1, 4, 'P'), (0, 7, 'k'));
+        char[,] blackReply = Board((2, 4, 'K'), (1, 4, 'P'), (0, 6, 'k'));
+        TrackingUpdate init = tracker.Update(Recognize(prePromo), forceCalculate: true, playAsBlack: false);
+        history.Update($"{init.StableFen} b - - 0 1");
+        TrackingUpdate afterReply = ConfirmAfterDwell(tracker, clock, blackReply, playAsBlack: false);
+        history.Update(MainWindow.BuildFullFen(afterReply, playAsBlack: false));
+        Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry(history.BuildPositionCommand(history.Current!.ToFen())));
+        int historyGenBeforeModal = history.Generation;
+
+        // Promotion picker modal opens over e8..e5, obscuring White King on e6 and showing Q/R/N icons.
+        char[,] modalFrame = Board((0, 4, 'Q'), (1, 4, 'R'), (3, 4, 'N'), (0, 6, 'k'));
+        BoardRecognitionResult modalRecognition = Recognize(modalFrame);
+        modalRecognition.ClassScores[1, 4, (int)PieceClass.WhiteKing] = 0.35;
+        modalRecognition.ClassScores[0, 4, (int)PieceClass.WhiteKing] = 0.25;
+
+        for (int i = 0; i < 3; i++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(40));
+            TrackingUpdate modalUpdate = tracker.Update(modalRecognition, forceCalculate: false, playAsBlack: false);
+            if (!modalUpdate.IsDebounced)
+            {
+                // Must NOT fabricate a phantom White King on R/P/Q/N when king disappeared during modal.
+                Assert.False(modalUpdate.IsValid);
+                Assert.Equal(0, modalUpdate.WhiteKings);
+                Assert.Equal(1, modalUpdate.BlackKings);
+            }
+        }
+
+        // Modal closes after player picks Queen on e8; king on e6 is visible again.
+        char[,] promoted = Board((2, 4, 'K'), (0, 4, 'Q'), (0, 6, 'k'));
+        clock.Advance(TimeSpan.FromMilliseconds(40));
+        TrackingUpdate settled = ConfirmAfterDwell(tracker, clock, promoted, playAsBlack: false, intervalMs: 40);
+
+        Assert.False(settled.IsDebounced);
+        Assert.True(settled.IsValid);
+        Assert.False(settled.IsIllegalPosition);
+        Assert.Equal('Q', settled.Grid[0, 4]);
+        Assert.Equal('K', settled.Grid[2, 4]);
+
+        string promotedFen = MainWindow.BuildFullFen(settled, playAsBlack: false);
+        history.Update(promotedFen);
+        Assert.Equal(historyGenBeforeModal, history.Generation);
+        Assert.Contains("e7e8q", history.Moves);
+        Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry(history.BuildPositionCommand(promotedFen)));
+    }
+
+    [Fact]
+    public void PromotionModalWithFourIconsAndVisibleKingsIsDebouncedUntilSelectionCompletes()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 18, 0, 0, TimeSpan.Zero));
+        var tracker = new GameStateTracker(
+            clock,
+            GameStateTracker.GetRequiredStableFrames(isBlitzMode: true),
+            GameStateTracker.GetMinTransitionDwell(isBlitzMode: true));
+        var history = new GameHistorySession();
+
+        // Endgame: White K on g1 (7,6), P on a7 (1,0); Black k on g7 (1,6).
+        char[,] prePromo = Board((7, 6, 'K'), (1, 0, 'P'), (1, 6, 'k'));
+        char[,] blackMoved = Board((7, 6, 'K'), (1, 0, 'P'), (1, 7, 'k'));
+        TrackingUpdate init = tracker.Update(Recognize(prePromo), forceCalculate: true, playAsBlack: false);
+        history.Update($"{init.StableFen} b - - 0 1");
+        TrackingUpdate afterBlack = ConfirmAfterDwell(tracker, clock, blackMoved, playAsBlack: false);
+        history.Update(MainWindow.BuildFullFen(afterBlack, playAsBlack: false));
+        int genBefore = history.Generation;
+
+        // Promotion picker draws Q/R/B/N over a8..a5 while a7 pawn visually transitions.
+        char[,] modalFourIcons = Board((7, 6, 'K'), (0, 0, 'Q'), (1, 0, 'R'), (2, 0, 'B'), (3, 0, 'N'), (1, 7, 'k'));
+        for (int frame = 1; frame <= 6; frame++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(40));
+            TrackingUpdate modalUpdate = tracker.Update(Recognize(modalFourIcons), forceCalculate: false, playAsBlack: false);
+            // Frames stay either debounced, unchanged (pure arrivals suppressed), or rejected as illegal (never accepted).
+            Assert.True(
+                modalUpdate.IsDebounced || modalUpdate.IsUnchanged || modalUpdate.IsIllegalPosition,
+                $"Four-icon promotion modal frame {frame} must not be accepted as a legal move.");
+            Assert.False(modalUpdate.ShouldCalculateMove);
+        }
+
+        // Player chooses Queen on a8 -> confirms cleanly and preserves hist=moves.
+        char[,] promoted = Board((7, 6, 'K'), (0, 0, 'Q'), (1, 7, 'k'));
+        clock.Advance(TimeSpan.FromMilliseconds(40));
+        TrackingUpdate settled = ConfirmAfterDwell(tracker, clock, promoted, playAsBlack: false, intervalMs: 40);
+
+        Assert.True(settled.IsValid);
+        Assert.False(settled.IsIllegalPosition);
+        string promotedFen = MainWindow.BuildFullFen(settled, playAsBlack: false);
+        history.Update(promotedFen);
+        Assert.Equal(genBefore, history.Generation);
+        Assert.Contains("a7a8q", history.Moves);
+        Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry(history.BuildPositionCommand(promotedFen)));
+    }
+
     private static void AssertImpossibleMaterialGrowthWaitsForFifthFrame(
         string initialFen,
         string grownFen,
