@@ -125,6 +125,12 @@ namespace ChGhost
         private string? _activeFen = null;
         private string? _lastStableFullFen = null;
         private string? _lastRenderedStateKey = null;
+        private bool _hasLastMoveTelemetry;
+        private double _lastTelemetrySearchMs;
+        private int _lastTelemetryDepth;
+        private string _lastTelemetryPonder = "off";
+        private string? _lastStrengthUiKey;
+        private string? _lastTelemetryUiKey;
 
         private char[,]? _currentGrid = null;
         private bool _isScanning = false;
@@ -162,6 +168,7 @@ namespace ChGhost
             _engine = new StockfishEngine(_enginePath, _settings, _logger);
             InitializeComponent();
             LoadConfig();
+            ResetMoveTelemetry();
             UpdateUI();
 
             ApplySpeedPreset();
@@ -706,6 +713,7 @@ namespace ChGhost
                     case 14:
                         _isBlitzTurboMode = !_isBlitzTurboMode;
                         ApplySpeedPreset();
+                        RefreshTelemetryStrengthOnly();
                         UpdateUI();
                         break;
 
@@ -721,6 +729,7 @@ namespace ChGhost
                             _startupWarning = "Не удалось сохранить настройки движка.";
                         }
                         _ = RestartEngineAsync();
+                        RefreshTelemetryStrengthOnly();
                         UpdateUI();
                         if (_isRunning) _ = RunScanAndSuggestAsync(forceCalculate: true);
                         break;
@@ -1309,6 +1318,7 @@ namespace ChGhost
             _lastRenderedStateKey = null;
             _currentGrid = null;
             _advisorMoves.Clear();
+            ResetMoveTelemetry();
         }
 
         private void InvalidateScanState(bool requestRescan = false, bool forceCalculate = false)
@@ -1420,6 +1430,118 @@ namespace ChGhost
             return $"ChGhost · {sideText} · {stateText} · {speedText}{strengthSuffix} · {modeText}";
         }
 
+        private enum UiSemanticTone
+        {
+            Paused,
+            Running,
+            Warning,
+            Error
+        }
+
+        private UiSemanticTone ResolveStatusTone(string statusMessage)
+        {
+            if (statusMessage.StartsWith("Ошибка", StringComparison.Ordinal)
+                || statusMessage.StartsWith("Не найден", StringComparison.Ordinal)
+                || statusMessage.StartsWith("Нелегальная", StringComparison.Ordinal)
+                || statusMessage.StartsWith("Не удалось", StringComparison.Ordinal))
+            {
+                return UiSemanticTone.Error;
+            }
+
+            if (!string.IsNullOrEmpty(_startupWarning)
+                || statusMessage.Contains("перекрыта", StringComparison.OrdinalIgnoreCase)
+                || statusMessage.Contains("не видна", StringComparison.OrdinalIgnoreCase)
+                || statusMessage.Contains("Низкая уверенность", StringComparison.Ordinal)
+                || statusMessage.Contains("Незнакомый стиль", StringComparison.Ordinal)
+                || statusMessage.StartsWith("Дождитесь", StringComparison.Ordinal))
+            {
+                return UiSemanticTone.Warning;
+            }
+
+            return _isRunning ? UiSemanticTone.Running : UiSemanticTone.Paused;
+        }
+
+        private void UpdateStrengthDisplay()
+        {
+            string strengthKey = $"{_isBlitzTurboMode}|{_settings.FullStrength}|{_settings.TargetElo}";
+            if (string.Equals(strengthKey, _lastStrengthUiKey, StringComparison.Ordinal))
+                return;
+            _lastStrengthUiKey = strengthKey;
+
+            StrengthDisplayState strength = HudTelemetryFormatter.FormatStrengthState(
+                _isBlitzTurboMode,
+                _settings.FullStrength,
+                _settings.TargetElo);
+
+            StrengthBadge.Visibility = strength.ShowMaxBadge ? Visibility.Visible : Visibility.Collapsed;
+            StrengthBadgeText.Text = strength.MaxBadgeText;
+            EloTargetControl.IsEnabled = strength.IsEloControlEnabled;
+            EloTargetControl.ToolTip = strength.EloControlTooltip;
+            EloTargetText.Text = strength.EloControlText;
+            EloTargetText.Foreground = strength.IsEloControlEnabled ? RunningHeaderBrush : MutedTextBrush;
+        }
+
+        private void ResetMoveTelemetry() =>
+            UpdateMoveTelemetryDisplay(hasMeasurement: false, searchTimeMs: 0, depth: 0, ponderTelemetry: "off");
+
+        private void RefreshTelemetryStrengthOnly()
+        {
+            UpdateStrengthDisplay();
+            UpdateMoveTelemetryDisplay(_hasLastMoveTelemetry, _lastTelemetrySearchMs, _lastTelemetryDepth, _lastTelemetryPonder);
+        }
+
+        private void UpdateMoveTelemetryDisplay(bool hasMeasurement, double searchTimeMs, int depth, string ponderTelemetry)
+        {
+            _hasLastMoveTelemetry = hasMeasurement;
+            _lastTelemetrySearchMs = searchTimeMs;
+            _lastTelemetryDepth = depth;
+            _lastTelemetryPonder = ponderTelemetry;
+
+            TelemetryDisplayState state = HudTelemetryFormatter.FormatTelemetry(
+                hasMeasurement,
+                searchTimeMs,
+                depth,
+                ponderTelemetry,
+                _settings.PonderEnabled,
+                _isBlitzTurboMode,
+                _settings.FullStrength,
+                _settings.TargetElo);
+
+            string telemetryKey = $"{state.SearchTimeText}|{state.DepthText}|{state.PonderKind}|{state.PonderBadgeText}|{state.PresetStrengthText}";
+            if (string.Equals(telemetryKey, _lastTelemetryUiKey, StringComparison.Ordinal))
+                return;
+            _lastTelemetryUiKey = telemetryKey;
+
+            TelemetryTimeText.Text = state.SearchTimeText;
+            TelemetryDepthText.Text = state.DepthText;
+            TelemetryPonderText.Text = state.PonderBadgeText;
+            TelemetryPresetText.Text = state.PresetStrengthText;
+
+            switch (state.PonderKind)
+            {
+                case PonderTelemetryKind.Hit:
+                    TelemetryPonderText.Foreground = RunningAccentBrush;
+                    TelemetryPonderChip.Background = PonderHitBgBrush;
+                    TelemetryPonderChip.BorderBrush = PonderHitBorderBrush;
+                    break;
+                case PonderTelemetryKind.Adopt:
+                    TelemetryPonderText.Foreground = PonderAdoptTextBrush;
+                    TelemetryPonderChip.Background = PonderAdoptBgBrush;
+                    TelemetryPonderChip.BorderBrush = PonderAdoptBorderBrush;
+                    break;
+                case PonderTelemetryKind.Miss:
+                    TelemetryPonderText.Foreground = WarningStatusBrush;
+                    TelemetryPonderChip.Background = PonderMissBgBrush;
+                    TelemetryPonderChip.BorderBrush = PonderMissBorderBrush;
+                    break;
+                default:
+                    TelemetryPonderText.Foreground = MutedTextBrush;
+                    TelemetryPonderChip.Background = PonderOffBgBrush;
+                    TelemetryPonderChip.BorderBrush = PonderOffBorderBrush;
+                    break;
+            }
+        }
+
         private void UpdateUI(string? customStatus = null)
         {
             HeaderText.Text = FormatOverlayHeader(
@@ -1429,45 +1551,52 @@ namespace ChGhost
                 _settings.FullStrength,
                 _settings.TargetElo,
                 IsUsingOnnxRecognizer);
-            // Замороженные кисти: во время [OCCLUSION] UpdateUI не создаёт новые SolidColorBrush на каждый тик.
+            // Use frozen brushes so UI updates avoid allocating new SolidColorBrush objects.
             HeaderText.Foreground = _isRunning ? RunningHeaderBrush : PausedHeaderBrush;
+            UpdateStrengthDisplay();
 
+            string resolvedStatus;
             if (customStatus != null)
-            {
-                StatusText.Text = customStatus;
-                return;
-            }
-
-            if (!string.IsNullOrEmpty(_startupWarning))
-            {
-                StatusText.Text = _startupWarning;
-                return;
-            }
-
-            if (!HasValidBoardBounds())
-            {
-                StatusText.Text = "Alt+F автопоиск доски · или Alt+1 (верх-лево) и Alt+2 (низ-право)";
-                return;
-            }
-
-            if (!HasValidSignatures())
-            {
-                StatusText.Text = "Нет эталонов. Откройте начальную позицию и нажмите Alt+3.";
-                return;
-            }
-
-            if (_isRunning)
+                resolvedStatus = customStatus;
+            else if (!string.IsNullOrEmpty(_startupWarning))
+                resolvedStatus = _startupWarning;
+            else if (!HasValidBoardBounds())
+                resolvedStatus = "Alt+F автопоиск доски · или Alt+1 (верх-лево) и Alt+2 (низ-право)";
+            else if (!HasValidSignatures())
+                resolvedStatus = "Нет эталонов. Откройте начальную позицию и нажмите Alt+3.";
+            else if (_isRunning)
             {
                 if (!string.IsNullOrEmpty(_lastMoveRussianText))
-                    StatusText.Text = $"Ваш ход: {_lastMoveRussianText}";
+                    resolvedStatus = $"Ваш ход: {_lastMoveRussianText}";
                 else if (!string.IsNullOrEmpty(_debugInfo))
-                    StatusText.Text = _debugInfo;
+                    resolvedStatus = _debugInfo;
                 else
-                    StatusText.Text = "Ожидание хода соперника…";
+                    resolvedStatus = "Ожидание хода соперника…";
             }
             else
             {
-                StatusText.Text = "Пауза · Alt+3 для анализа";
+                resolvedStatus = "Пауза · Alt+3 для анализа";
+            }
+
+            StatusText.Text = resolvedStatus;
+            switch (ResolveStatusTone(resolvedStatus))
+            {
+                case UiSemanticTone.Error:
+                    StatusIndicatorDot.Background = ErrorStatusBrush;
+                    StatusText.Foreground = ErrorStatusBrush;
+                    break;
+                case UiSemanticTone.Warning:
+                    StatusIndicatorDot.Background = WarningStatusBrush;
+                    StatusText.Foreground = WarningStatusBrush;
+                    break;
+                case UiSemanticTone.Running:
+                    StatusIndicatorDot.Background = RunningAccentBrush;
+                    StatusText.Foreground = RunningHeaderBrush;
+                    break;
+                default:
+                    StatusIndicatorDot.Background = PausedDotBrush;
+                    StatusText.Foreground = PausedHeaderBrush;
+                    break;
             }
         }
 
@@ -2557,6 +2686,9 @@ namespace ChGhost
                 int appliedDelayMs = 0;
                 int pvCount = 1;
                 int pickIndex = 1;
+                double telemetrySearchMs = 0;
+                int telemetryDepth = 0;
+                string telemetryPonder = "off";
 
                 var engineCacheKey = EngineResultCacheKey.BuildKey(
                     fullFen,
@@ -2581,6 +2713,9 @@ namespace ChGhost
                     candidates = cachedSnapshot.Candidates;
                     pvCount = cachedSnapshot.PvCount;
                     pickIndex = cachedSnapshot.PickIndex;
+                    telemetrySearchMs = 0;
+                    telemetryDepth = candidates.FirstOrDefault()?.Depth ?? 0;
+                    telemetryPonder = _settings.PonderEnabled ? "hit" : "off";
                     foreach (string alt in cachedSnapshot.AdvisorMoves)
                         _advisorMoves.Add(alt);
                     _logger.Info($"[CACHE] Reusing Stockfish result (pv={pvCount}, pick=#{pickIndex}) for unchanged position fen={fullFen}.");
@@ -2885,6 +3020,9 @@ namespace ChGhost
                         currentRepKey);
                     bool ponderHit = ponderTelemetry is "hit" or "adopt";
                     int finalDepth = finalSelectedCandidate?.Depth ?? rawPv1?.Depth ?? 0;
+                    telemetrySearchMs = sfStopwatch.Elapsed.TotalMilliseconds;
+                    telemetryDepth = finalDepth;
+                    telemetryPonder = ponderTelemetry;
                     string histTelemetry = ClassifyHistoryTelemetry(positionCommand);
                     _logger.Info($"[MOVE] black={playAsBlackSnap} | inferMs={inferMs:F1} | dirty={dirtyCount} | sfMs={sfStopwatch.Elapsed.TotalMilliseconds:F1} | ponderHit={ponderHit} | ponder={ponderTelemetry} | depth={finalDepth} | flips={streamingGate.ArrowChangesCount} | antiDraw={(antiDrawSwitched ? 1 : 0)} | hist={histTelemetry} | delayMs={appliedDelayMs} | pv={pvCount} | pick=#{pickIndex} | fen={fullFen} | best={bestMove}");
                     _engineResultCache.Store(
@@ -2909,6 +3047,7 @@ namespace ChGhost
                     _lastBestMove = bestMove;
                     (_lastMoveIsCastling, _lastMoveRussianText) = FormatMoveForDisplay(bestMove, stableGrid);
 
+                    UpdateMoveTelemetryDisplay(true, telemetrySearchMs, telemetryDepth, telemetryPonder);
                     RedrawOverlayIfNeeded(fullFen);
                     UpdateUI();
                 }
@@ -3293,13 +3432,28 @@ namespace ChGhost
         }
 
         private static readonly SolidColorBrush ArrowOutlineBrush = CreateFrozenBrush(System.Windows.Media.Color.FromArgb(204, 0, 0, 0));
-        private static readonly SolidColorBrush RunningHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(0, 255, 136));
-        private static readonly SolidColorBrush PausedHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(255, 200, 60));
+        private static readonly SolidColorBrush RunningHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(244, 244, 245));
+        private static readonly SolidColorBrush PausedHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(161, 161, 170));
+        private static readonly SolidColorBrush MutedTextBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(99, 99, 110));
+        private static readonly SolidColorBrush RunningAccentBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(88, 184, 134));
+        private static readonly SolidColorBrush PausedDotBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(212, 155, 75));
+        private static readonly SolidColorBrush WarningStatusBrush = PausedDotBrush;
+        private static readonly SolidColorBrush ErrorStatusBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(200, 90, 90));
+        private static readonly SolidColorBrush PonderHitBgBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(19, 34, 27));
+        private static readonly SolidColorBrush PonderHitBorderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(36, 66, 51));
+        private static readonly SolidColorBrush PonderAdoptTextBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(212, 212, 216));
+        private static readonly SolidColorBrush PonderAdoptBgBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(24, 24, 30));
+        private static readonly SolidColorBrush PonderAdoptBorderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(45, 45, 53));
+        private static readonly SolidColorBrush PonderMissBgBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(33, 26, 17));
+        private static readonly SolidColorBrush PonderMissBorderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(66, 52, 31));
+        private static readonly SolidColorBrush PonderOffBgBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(17, 17, 20));
+        private static readonly SolidColorBrush PonderOffBorderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(34, 34, 40));
 
         internal static readonly SolidColorBrush XRayBadgeBackground =
             CreateFrozenBrush(System.Windows.Media.Color.FromArgb(200, 15, 20, 25));
 
-        internal static readonly SolidColorBrush XRayWhiteForeground = RunningHeaderBrush;
+        internal static readonly SolidColorBrush XRayWhiteForeground =
+            CreateFrozenBrush(System.Windows.Media.Color.FromRgb(0, 255, 136));
 
         internal static readonly SolidColorBrush XRayBlackForeground =
             CreateFrozenBrush(System.Windows.Media.Color.FromRgb(255, 140, 50));

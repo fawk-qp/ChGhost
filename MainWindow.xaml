@@ -9,20 +9,155 @@
         ShowInTaskbar="False"
         WindowState="Maximized">
     <Canvas x:Name="OverlayCanvas">
-        <Border x:Name="StatusBox" Canvas.Left="20" Canvas.Top="20"
-                Background="#DD11161D" BorderBrush="#00FF88" BorderThickness="1.5"
-                CornerRadius="8" Padding="14,10">
+        <Border x:Name="StatusBox"
+                Canvas.Left="20"
+                Canvas.Top="20"
+                Background="{StaticResource ObsidianHudShellBrush}"
+                BorderBrush="{StaticResource ObsidianBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="14,11"
+                SnapsToDevicePixels="True">
             <StackPanel>
-                <TextBlock x:Name="HeaderText" Foreground="#00FF88"
-                           FontFamily="Consolas" FontSize="14" FontWeight="Bold"
-                           Text="ChGhost · Белые · Пауза · ONNX"/>
-                <TextBlock x:Name="StatusText" Foreground="#FFFFFF"
-                           FontFamily="Consolas" FontSize="13" Margin="0,4,0,6"
+                <!-- Header row: status dot, title, strength MAX/ELO cluster, subtle monochrome floral accent -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border x:Name="StatusIndicatorDot"
+                                Width="7"
+                                Height="7"
+                                CornerRadius="3.5"
+                                Margin="0,0,8,0"
+                                VerticalAlignment="Center"
+                                Background="{StaticResource ObsidianAccentAmberBrush}"/>
+                        <TextBlock x:Name="HeaderText"
+                                   FontFamily="{StaticResource ObsidianUiFont}"
+                                   FontSize="13"
+                                   FontWeight="SemiBold"
+                                   Foreground="{StaticResource ObsidianTextPrimaryBrush}"
+                                   VerticalAlignment="Center"
+                                   Text="ChGhost · Белые · Пауза · ONNX"/>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="14,0,0,0" VerticalAlignment="Center">
+                        <Border x:Name="StrengthBadge"
+                                Style="{StaticResource ObsidianBadgeStyle}"
+                                Margin="0,0,6,0">
+                            <TextBlock x:Name="StrengthBadgeText"
+                                       Style="{StaticResource ObsidianMonoMetricTextStyle}"
+                                       FontWeight="Bold"
+                                       Text="MAX"/>
+                        </Border>
+
+                        <Border x:Name="EloTargetControl"
+                                Style="{StaticResource ObsidianBadgeStyle}"
+                                Margin="0,0,8,0"
+                                IsEnabled="False"
+                                ToolTip="Ограничение ELO отключено при максимальной силе MAX (Alt+E — переключить).">
+                            <TextBlock x:Name="EloTargetText"
+                                       Style="{StaticResource ObsidianMonoMetricTextStyle}"
+                                       Text="ELO выкл."/>
+                        </Border>
+
+                        <!-- Minimalist monochrome botanical accent -->
+                        <Viewbox Width="14" Height="14" Opacity="0.28" VerticalAlignment="Center" IsHitTestVisible="False">
+                            <Canvas Width="16" Height="16">
+                                <Path Fill="{StaticResource ObsidianTextSecondaryBrush}"
+                                      Data="M8,7.2 C6.7,4.9 7.0,2.2 8,0.9 C9.0,2.2 9.3,4.9 8,7.2 Z M8.7,7.6 C10.6,5.8 13.3,5.5 14.8,6.2 C13.7,7.6 11.2,8.4 8.7,7.6 Z M8.5,8.4 C10.8,9.8 12.1,12.2 12.0,13.9 C10.3,13.3 8.8,11.0 8.5,8.4 Z M7.5,8.4 C7.2,11.0 5.7,13.3 4.0,13.9 C3.9,12.2 5.2,9.8 7.5,8.4 Z M7.3,7.6 C4.8,8.4 2.3,7.6 1.2,6.2 C2.7,5.5 5.4,5.8 7.3,7.6 Z"/>
+                                <Ellipse Canvas.Left="6.9" Canvas.Top="6.9" Width="2.2" Height="2.2"
+                                         Fill="{StaticResource ObsidianWindowBgBrush}"
+                                         Stroke="{StaticResource ObsidianTextSecondaryBrush}"
+                                         StrokeThickness="0.6"/>
+                            </Canvas>
+                        </Viewbox>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Primary status line -->
+                <TextBlock x:Name="StatusText"
+                           FontFamily="{StaticResource ObsidianUiFont}"
+                           FontSize="12.5"
+                           Foreground="{StaticResource ObsidianTextPrimaryBrush}"
+                           Margin="0,7,0,8"
+                           TextWrapping="Wrap"
+                           MaxWidth="540"
                            Text="Alt+F автопоиск доски · или Alt+1 (верх-лево) и Alt+2 (низ-право)"/>
-                <Border Height="1" Background="#33FFFFFF" Margin="0,2,0,6"/>
-                <TextBlock x:Name="HotkeysText" Foreground="#99AAB5"
-                           FontFamily="Consolas" FontSize="11"
-                           Text="Alt+F автопоиск · Alt+1/2 углы · Alt+3 старт · Alt+S старт/пауза · Alt+R ход&#x0a;Alt+M ONNX/шаблоны · Alt+H советник · Alt+T задержка · Alt+D метки · Alt+Q выход"/>
+
+                <!-- Hairline divider with subtle monochrome botanical ornament -->
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" Style="{StaticResource ObsidianDividerStyle}" VerticalAlignment="Center"/>
+                    <Path Grid.Column="1"
+                          Margin="8,0"
+                          Opacity="0.30"
+                          Fill="{StaticResource ObsidianTextSecondaryBrush}"
+                          Data="M0,3 C2.6,1.1 5.0,1.1 7,3 C9.0,1.1 11.4,1.1 14,3 C11.4,4.9 9.0,4.9 7,3 C5.0,4.9 2.6,4.9 0,3 Z"
+                          VerticalAlignment="Center"
+                          IsHitTestVisible="False"/>
+                    <Border Grid.Column="2" Style="{StaticResource ObsidianDividerStyle}" VerticalAlignment="Center"/>
+                </Grid>
+
+                <!-- Compact live telemetry strip for last calculated move -->
+                <Border x:Name="TelemetryCard"
+                        Background="{StaticResource ObsidianSurfaceBrush}"
+                        BorderBrush="{StaticResource ObsidianBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="8,5"
+                        Margin="0,0,0,8"
+                        SnapsToDevicePixels="True">
+                    <StackPanel Orientation="Horizontal">
+                        <Border Style="{StaticResource ObsidianTelemetryChipStyle}" Margin="0,0,6,0">
+                            <TextBlock x:Name="TelemetryTimeText"
+                                       Style="{StaticResource ObsidianMonoMetricTextStyle}"
+                                       Text="— ms"/>
+                        </Border>
+
+                        <Border Style="{StaticResource ObsidianTelemetryChipStyle}" Margin="0,0,6,0">
+                            <TextBlock x:Name="TelemetryDepthText"
+                                       Style="{StaticResource ObsidianMonoMetricTextStyle}"
+                                       Text="d—"/>
+                        </Border>
+
+                        <Border x:Name="TelemetryPonderChip"
+                                Style="{StaticResource ObsidianTelemetryChipStyle}"
+                                Margin="0,0,6,0">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="{StaticResource ObsidianMonoFont}"
+                                           FontSize="10"
+                                           Foreground="{StaticResource ObsidianTextMutedBrush}"
+                                           VerticalAlignment="Center"
+                                           Text="PONDER "/>
+                                <TextBlock x:Name="TelemetryPonderText"
+                                           Style="{StaticResource ObsidianMonoMetricTextStyle}"
+                                           FontWeight="SemiBold"
+                                           Text="OFF"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource ObsidianTelemetryChipStyle}">
+                            <TextBlock x:Name="TelemetryPresetText"
+                                       Style="{StaticResource ObsidianMonoMetricTextStyle}"
+                                       Text="BLITZ · MAX"/>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <!-- Hotkeys reference -->
+                <TextBlock x:Name="HotkeysText"
+                           FontFamily="{StaticResource ObsidianUiFont}"
+                           FontSize="10.5"
+                           Foreground="{StaticResource ObsidianTextMutedBrush}"
+                           LineHeight="16"
+                           Text="Alt+F автопоиск · Alt+1/2 углы · Alt+3 старт · Alt+S старт/пауза · Alt+R ход&#x0a;Alt+M ONNX/шаблоны · Alt+H советник · Alt+T задержка · Alt+B/E режим/сила · Alt+D · Alt+Q"/>
             </StackPanel>
         </Border>
     </Canvas>
