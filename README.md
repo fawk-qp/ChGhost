@@ -7,11 +7,11 @@
 ChGhost is a click-through chess overlay for local position analysis on Windows x64 (.NET 10, WPF). It captures the board region, recognizes pieces with ONNX (or a template fallback), validates the position as FEN, and sends it to Stockfish over UCI.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/.NET%2010-WPF%20x64-242933?style=flat-square&labelColor=0D1117&logo=dotnet&logoColor=F2F4F8" alt=".NET 10 WPF x64" />
-  <img src="https://img.shields.io/badge/ONNX%20Runtime-64x64%20%2B%2048x48-242933?style=flat-square&labelColor=0D1117&logo=onnx&logoColor=F2F4F8" alt="ONNX Runtime" />
-  <img src="https://img.shields.io/badge/Engine-Stockfish%20UCI-161B22?style=flat-square&labelColor=0D1117" alt="Stockfish UCI" />
-  <img src="https://img.shields.io/badge/xUnit-377%2F377%20Pass-242933?style=flat-square&labelColor=0D1117" alt="377/377 xUnit Pass" />
-  <img src="https://img.shields.io/badge/Overlay%20UI-Russian%20Preserved-161B22?style=flat-square&labelColor=0D1117" alt="Russian Overlay UI Preserved" />
+  <img src="https://img.shields.io/badge/.NET%2010-WPF%20x64-141A24?style=flat-square&labelColor=0B0E14&logo=dotnet&logoColor=F2F4F8" alt=".NET 10 WPF x64" />
+  <img src="https://img.shields.io/badge/ONNX%20Runtime-64x64%20%2B%2048x48-141A24?style=flat-square&labelColor=0B0E14&logo=onnx&logoColor=F2F4F8" alt="ONNX Runtime" />
+  <img src="https://img.shields.io/badge/Engine-Stockfish%20UCI-141A24?style=flat-square&labelColor=0B0E14" alt="Stockfish UCI" />
+  <img src="https://img.shields.io/badge/xUnit-377%2F377%20Pass-141A24?style=flat-square&labelColor=0B0E14" alt="377/377 xUnit Pass" />
+  <img src="https://img.shields.io/badge/Overlay%20UI-Russian%20Preserved-141A24?style=flat-square&labelColor=0B0E14" alt="Russian Overlay UI Preserved" />
 </p>
 
 > **Language note:** The overlay UI, status messages, and diagnostic prompts intentionally remain in Russian, while all documentation is in English.
