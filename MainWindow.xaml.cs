@@ -1961,7 +1961,7 @@ namespace ChGhost
             double w = board.Width;
             double h = board.Height;
 
-            var gridBrush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(140, 0, 255, 136));
+            SolidColorBrush gridBrush = ObsidianOverlayRenderer.CalibrationGridBrush;
 
             var border = new System.Windows.Shapes.Rectangle
             {
@@ -3290,9 +3290,20 @@ namespace ChGhost
             string advisorKey = _settings.ShowAdvisorArrows && _advisorMoves.Count > 0
                 ? string.Join(",", _advisorMoves)
                 : "-";
-            string primaryMove = !string.IsNullOrEmpty(_lastBestMove) ? _lastBestMove : _streamingPreviewMove;
-            bool primaryIsCastling = !string.IsNullOrEmpty(_lastBestMove) ? _lastMoveIsCastling : _streamingPreviewIsCastling;
-            return $"{_isRunning}|{_settings.StealthHumanize}|{_settings.HumanPacingEnabled}|{_settings.ShowAdvisorArrows}|{_playAsBlack}|{fullFen ?? "-"}|{primaryMove}|{primaryIsCastling}|{advisorKey}|{_showDebugOverlay}|{boundsKey}";
+            return ObsidianOverlayRenderer.BuildOverlayRenderStateKey(
+                _isRunning,
+                _settings.StealthHumanize,
+                _settings.HumanPacingEnabled,
+                _settings.ShowAdvisorArrows,
+                _playAsBlack,
+                fullFen,
+                _lastBestMove,
+                _lastMoveIsCastling,
+                _streamingPreviewMove,
+                _streamingPreviewIsCastling,
+                advisorKey,
+                _showDebugOverlay,
+                boundsKey);
         }
 
         private void ClearGraphics()
@@ -3320,20 +3331,16 @@ namespace ChGhost
             {
                 DrawXRayLabels(_currentGrid);
             }
-            string? primaryMove = !string.IsNullOrEmpty(_lastBestMove)
-                ? _lastBestMove
-                : (!string.IsNullOrEmpty(_streamingPreviewMove) ? _streamingPreviewMove : null);
-            bool primaryIsCastling = !string.IsNullOrEmpty(_lastBestMove)
-                ? _lastMoveIsCastling
-                : _streamingPreviewIsCastling;
+
+            bool hasFinal = !string.IsNullOrEmpty(_lastBestMove);
+            bool isPreview = !hasFinal && !string.IsNullOrEmpty(_streamingPreviewMove);
+            string? primaryMove = hasFinal ? _lastBestMove : (isPreview ? _streamingPreviewMove : null);
+            bool primaryIsCastling = hasFinal ? _lastMoveIsCastling : _streamingPreviewIsCastling;
 
             if (!string.IsNullOrEmpty(primaryMove) && primaryMove.Length >= 4)
             {
-                if (_settings.ShowAdvisorArrows && !string.IsNullOrEmpty(_lastBestMove))
+                if (_settings.ShowAdvisorArrows && hasFinal)
                 {
-                    double advisorOpacity = Math.Clamp(_settings.AdvisorArrowOpacity, 0.2, 1.0);
-                    System.Windows.Media.Color advisorColor1 = ParseAdvisorColor(_settings.AdvisorArrowColor1, System.Windows.Media.Color.FromRgb(0, 229, 255));
-                    System.Windows.Media.Color advisorColor2 = ParseAdvisorColor(_settings.AdvisorArrowColor2, System.Windows.Media.Color.FromRgb(224, 64, 251));
                     int advisorIndex = 0;
                     foreach (string altMove in _advisorMoves)
                     {
@@ -3341,18 +3348,15 @@ namespace ChGhost
                             break;
                         DrawSingleArrow(
                             altMove,
-                            advisorIndex == 0 ? advisorColor1 : advisorColor2,
-                            thickness: 6.4,
-                            opacity: advisorOpacity,
-                            highContrastOutline: true);
+                            advisorIndex == 0 ? ObsidianArrowRole.AdvisorPrimary : ObsidianArrowRole.AdvisorSecondary);
                         advisorIndex++;
                     }
                 }
 
                 if (primaryIsCastling)
-                    DrawCastlingArrows(primaryMove);
+                    DrawCastlingArrows(primaryMove, isPreview);
                 else
-                    DrawSingleArrow(primaryMove, System.Windows.Media.Color.FromArgb(215, 0, 255, 136), thickness: 8);
+                    DrawSingleArrow(primaryMove, isPreview ? ObsidianArrowRole.StreamingPreview : ObsidianArrowRole.FinalPrimary);
             }
             _lastRenderedStateKey = BuildRenderStateKey(fullFen ?? _activeFen ?? _lastStableFullFen);
         }
@@ -3380,6 +3384,8 @@ namespace ChGhost
                     var badge = new Border
                     {
                         Background = XRayBadgeBackground,
+                        BorderBrush = XRayBadgeBorderBrush,
+                        BorderThickness = XRayBadgeBorderThickness,
                         CornerRadius = XRayBadgeCornerRadius,
                         Padding = XRayBadgePadding,
                         Child = new TextBlock
@@ -3398,9 +3404,9 @@ namespace ChGhost
             }
         }
 
-        private void DrawCastlingArrows(string kingUciMove)
+        private void DrawCastlingArrows(string kingUciMove, bool isPreview)
         {
-            DrawSingleArrow(kingUciMove, System.Windows.Media.Color.FromArgb(225, 0, 255, 136), thickness: 8);
+            DrawSingleArrow(kingUciMove, isPreview ? ObsidianArrowRole.StreamingPreview : ObsidianArrowRole.FinalPrimary);
 
             string rookMove = kingUciMove switch
             {
@@ -3413,25 +3419,10 @@ namespace ChGhost
 
             if (!string.IsNullOrEmpty(rookMove))
             {
-                DrawSingleArrow(rookMove, System.Windows.Media.Color.FromArgb(205, 0, 200, 255), thickness: 5);
+                DrawSingleArrow(rookMove, isPreview ? ObsidianArrowRole.StreamingPreview : ObsidianArrowRole.FinalCastlingRook);
             }
         }
 
-        private static System.Windows.Media.Color ParseAdvisorColor(string? value, System.Windows.Media.Color fallback)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-                return fallback;
-            try
-            {
-                return (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(value.Trim());
-            }
-            catch (Exception ex) when (ex is FormatException or InvalidOperationException or ArgumentException or InvalidCastException)
-            {
-                return fallback;
-            }
-        }
-
-        private static readonly SolidColorBrush ArrowOutlineBrush = CreateFrozenBrush(System.Windows.Media.Color.FromArgb(204, 0, 0, 0));
         private static readonly SolidColorBrush RunningHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(244, 244, 245));
         private static readonly SolidColorBrush PausedHeaderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(161, 161, 170));
         private static readonly SolidColorBrush MutedTextBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(99, 99, 110));
@@ -3450,18 +3441,21 @@ namespace ChGhost
         private static readonly SolidColorBrush PonderOffBorderBrush = CreateFrozenBrush(System.Windows.Media.Color.FromRgb(34, 34, 40));
 
         internal static readonly SolidColorBrush XRayBadgeBackground =
-            CreateFrozenBrush(System.Windows.Media.Color.FromArgb(200, 15, 20, 25));
+            CreateFrozenBrush(System.Windows.Media.Color.FromArgb(220, 9, 9, 11));
+
+        private static readonly SolidColorBrush XRayBadgeBorderBrush = PonderAdoptBorderBrush;
+        private static readonly Thickness XRayBadgeBorderThickness = new(1);
 
         internal static readonly SolidColorBrush XRayWhiteForeground =
-            CreateFrozenBrush(System.Windows.Media.Color.FromRgb(0, 255, 136));
+            CreateFrozenBrush(System.Windows.Media.Color.FromRgb(244, 244, 245));
 
         internal static readonly SolidColorBrush XRayBlackForeground =
-            CreateFrozenBrush(System.Windows.Media.Color.FromRgb(255, 140, 50));
+            CreateFrozenBrush(System.Windows.Media.Color.FromRgb(200, 90, 90));
 
         internal static readonly System.Windows.Media.FontFamily XRayFontFamily = new("Consolas");
 
         private static readonly CornerRadius XRayBadgeCornerRadius = new(3);
-        private static readonly Thickness XRayBadgePadding = new(3, 0, 3, 0);
+        private static readonly Thickness XRayBadgePadding = new(4, 0, 4, 0);
 
         private static SolidColorBrush CreateFrozenBrush(System.Windows.Media.Color color)
         {
@@ -3501,7 +3495,7 @@ namespace ChGhost
             };
         }
 
-        private void DrawSingleArrow(string uciMove, System.Windows.Media.Color argbColor, double thickness, double opacity = 1.0, bool highContrastOutline = false)
+        private void DrawSingleArrow(string uciMove, ObsidianArrowRole role)
         {
             System.Windows.Rect board = GetBoardDipRect();
             if (board.Width <= 0 || board.Height <= 0)
@@ -3525,29 +3519,7 @@ namespace ChGhost
             double x2 = board.X + (c2 + 0.5) * cellW;
             double y2 = board.Y + (r2 + 0.5) * cellH;
 
-            System.Windows.Point[] vertices = BuildArrowVertices(x1, y1, x2, y2, thickness);
-            if (vertices.Length != 7)
-                return;
-
-            var geometry = new StreamGeometry { FillRule = FillRule.Nonzero };
-            using (StreamGeometryContext ctx = geometry.Open())
-            {
-                ctx.BeginFigure(vertices[0], isFilled: true, isClosed: true);
-                for (int i = 1; i < vertices.Length; i++)
-                    ctx.LineTo(vertices[i], isStroked: true, isSmoothJoin: true);
-            }
-            geometry.Freeze();
-
-            var path = new System.Windows.Shapes.Path
-            {
-                Data = geometry,
-                Fill = CreateFrozenBrush(argbColor),
-                Stroke = ArrowOutlineBrush,
-                StrokeThickness = highContrastOutline ? 1.5 : 1.0,
-                StrokeLineJoin = PenLineJoin.Round,
-                Opacity = opacity
-            };
-            OverlayCanvas.Children.Add(path);
+            ObsidianOverlayRenderer.RenderArrow(OverlayCanvas, x1, y1, x2, y2, cellW, cellH, role);
         }
 
         private void CloseFromHotkey()

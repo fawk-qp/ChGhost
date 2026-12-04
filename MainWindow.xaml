@@ -151,13 +151,80 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Hotkeys reference -->
+                <!-- Hotkeys reference: high-contrast pure white keycap badges + silver descriptions -->
+                <WrapPanel x:Name="HotkeysPanel" MaxWidth="540">
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+F"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="автопоиск"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+1/2"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="углы"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+3"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="старт"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+S"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="пауза"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+R"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="ход"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+M"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="ONNX/шаблоны"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+H"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="советник"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+T"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="задержка"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+B/E"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="режим/сила"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+D"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="метки"/>
+                    </StackPanel>
+                    <StackPanel Style="{StaticResource ObsidianHotkeyItemStyle}">
+                        <Border Style="{StaticResource ObsidianKeycapStyle}">
+                            <TextBlock Style="{StaticResource ObsidianKeycapTextStyle}" Text="Alt+Q"/>
+                        </Border>
+                        <TextBlock Style="{StaticResource ObsidianHotkeyDescStyle}" Text="выход"/>
+                    </StackPanel>
+                </WrapPanel>
+
+                <!-- Compatibility shadow element preserving HotkeysText x:Name -->
                 <TextBlock x:Name="HotkeysText"
-                           FontFamily="{StaticResource ObsidianUiFont}"
-                           FontSize="10.5"
-                           Foreground="{StaticResource ObsidianTextMutedBrush}"
-                           LineHeight="16"
-                           Text="Alt+F автопоиск · Alt+1/2 углы · Alt+3 старт · Alt+S старт/пауза · Alt+R ход&#x0a;Alt+M ONNX/шаблоны · Alt+H советник · Alt+T задержка · Alt+B/E режим/сила · Alt+D · Alt+Q"/>
+                           Visibility="Collapsed"
+                           Text="Alt+F автопоиск · Alt+1/2 углы · Alt+3 старт · Alt+S старт/пауза · Alt+R ход&#x0a;Alt+M ONNX/шаблоны · Alt+H советник · Alt+T задержка · Alt+B/E режим/сила · Alt+D метки · Alt+Q выход"/>
             </StackPanel>
         </Border>
     </Canvas>

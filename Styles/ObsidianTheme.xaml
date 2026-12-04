@@ -131,6 +131,43 @@
         </Style.Triggers>
     </Style>
 
+    <!-- Hotkey Keycap Badges -->
+    <SolidColorBrush x:Key="ObsidianKeycapBgBrush" Color="#18181F"/>
+    <SolidColorBrush x:Key="ObsidianKeycapBorderBrush" Color="#343440"/>
+    <SolidColorBrush x:Key="ObsidianKeycapTextBrush" Color="#FFFFFF"/>
+
+    <Style x:Key="ObsidianKeycapStyle" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource ObsidianKeycapBgBrush}"/>
+        <Setter Property="BorderBrush" Value="{StaticResource ObsidianKeycapBorderBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="CornerRadius" Value="4"/>
+        <Setter Property="Padding" Value="5,1"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+    </Style>
+
+    <Style x:Key="ObsidianKeycapTextStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource ObsidianMonoFont}"/>
+        <Setter Property="FontSize" Value="10"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="Foreground" Value="{StaticResource ObsidianKeycapTextBrush}"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <Style x:Key="ObsidianHotkeyItemStyle" TargetType="StackPanel">
+        <Setter Property="Orientation" Value="Horizontal"/>
+        <Setter Property="Margin" Value="0,2,9,2"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <Style x:Key="ObsidianHotkeyDescStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource ObsidianUiFont}"/>
+        <Setter Property="FontSize" Value="10.5"/>
+        <Setter Property="Foreground" Value="{StaticResource ObsidianTextSecondaryBrush}"/>
+        <Setter Property="Margin" Value="4,0,0,0"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
     <!-- Button -->
     <Style x:Key="ObsidianButtonStyle" TargetType="Button">
         <Setter Property="Background" Value="{StaticResource ObsidianElevatedBrush}"/>
