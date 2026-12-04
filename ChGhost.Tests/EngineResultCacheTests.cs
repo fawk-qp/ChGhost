@@ -107,6 +107,23 @@ public class EngineResultCacheTests
     }
 
     [Fact]
+    public void LazyAntiDrawMultiPvChangeInvalidatesTheCachedResult()
+    {
+        var cache = new EngineResultCache();
+        var baseline = AppSettings.CreateDefaults();
+        baseline.LazyAntiDrawMultiPv = true;
+        cache.Store(
+            EngineResultCache.BuildKey(StartFen, 180, true, 3, playAsBlack: false, baseline, activeProfile: 1, isBlitzTurboMode: true),
+            CreateSnapshot("e2e4"));
+
+        var eager = AppSettings.CreateDefaults();
+        eager.LazyAntiDrawMultiPv = false;
+        Assert.False(cache.TryGet(
+            EngineResultCache.BuildKey(StartFen, 180, true, 3, playAsBlack: false, eager, activeProfile: 1, isBlitzTurboMode: true),
+            out _));
+    }
+
+    [Fact]
     public void ExplicitInvalidateClearsTheCachedEntry()
     {
         var cache = new EngineResultCache();

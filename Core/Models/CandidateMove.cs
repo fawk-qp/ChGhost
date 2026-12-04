@@ -6,7 +6,8 @@ public sealed record CandidateMove(
     bool IsMate,
     int MateIn,
     int Depth,
-    int MultiPvIndex)
+    int MultiPvIndex,
+    string? PonderUci = null)
 {
     /// <summary>
     /// Нормализованная оценка в сантипешках для единого сравнения обычных позиций и форсированных матов.

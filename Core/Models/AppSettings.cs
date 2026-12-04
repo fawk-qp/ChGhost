@@ -14,9 +14,14 @@ public sealed class AppSettings
     public bool FullStrength { get; set; } = true;
     public int MoveTimeBlitzMs { get; set; } = 180;
     public int MoveTimeRapidMs { get; set; } = 550;
-    public int ScanIntervalBlitzMs { get; set; } = 120;
+    public int ScanIntervalBlitzMs { get; set; } = 35;
     public int ScanIntervalRapidMs { get; set; } = 450;
     public int CommandTimeoutMs { get; set; } = 3500;
+    public bool StreamingPvEnabled { get; set; } = true;
+    public int StreamingMinDepth { get; set; } = 10;
+    public int StreamingUiThrottleMs { get; set; } = 40;
+    public bool PonderEnabled { get; set; } = true;
+    public bool LazyAntiDrawMultiPv { get; set; } = true;
     public string RecognizerMode { get; set; } = "Auto";
 
     [JsonIgnore]
@@ -62,9 +67,14 @@ public sealed class AppSettings
         FullStrength = true,
         MoveTimeBlitzMs = 180,
         MoveTimeRapidMs = 550,
-        ScanIntervalBlitzMs = 120,
+        ScanIntervalBlitzMs = 35,
         ScanIntervalRapidMs = 450,
         CommandTimeoutMs = 3500
+        , StreamingPvEnabled = true
+        , StreamingMinDepth = 10
+        , StreamingUiThrottleMs = 40
+        , PonderEnabled = true
+        , LazyAntiDrawMultiPv = true
         , RecognizerMode = "Auto"
         , OnnxModelPath = "models/pieces_48x48_tiny.onnx"
         , EngineExecutablePath = "stockfish.exe"
@@ -99,9 +109,11 @@ public sealed class AppSettings
         TargetElo = Math.Clamp(TargetElo, 1000, 3200);
         MoveTimeBlitzMs = Math.Clamp(MoveTimeBlitzMs, 10, 60_000);
         MoveTimeRapidMs = Math.Clamp(MoveTimeRapidMs, 10, 60_000);
-        ScanIntervalBlitzMs = Math.Clamp(ScanIntervalBlitzMs, 50, 10_000);
+        ScanIntervalBlitzMs = Math.Clamp(ScanIntervalBlitzMs, 20, 10_000);
         ScanIntervalRapidMs = Math.Clamp(ScanIntervalRapidMs, 50, 10_000);
         CommandTimeoutMs = Math.Clamp(CommandTimeoutMs, 250, 60_000);
+        StreamingMinDepth = Math.Clamp(StreamingMinDepth, 1, 40);
+        StreamingUiThrottleMs = Math.Clamp(StreamingUiThrottleMs, 0, 1000);
         RecognizerMode = RecognizerMode?.Trim().ToLowerInvariant() switch
         {
             "onnx" => "Onnx",

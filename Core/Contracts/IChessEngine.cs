@@ -2,8 +2,15 @@ using ChGhost.Core.Models;
 
 namespace ChGhost.Core.Contracts;
 
+public sealed record EngineSearchResult(
+    string BestMove,
+    string? PonderMove,
+    IReadOnlyList<CandidateMove> Candidates);
+
 public interface IChessEngine : IAsyncDisposable
 {
+    bool IsPonderActive { get; }
+
     Task EnsureRunningAsync(CancellationToken cancellationToken);
     Task NewGameAsync(CancellationToken cancellationToken);
     Task<string> GetBestMoveAsync(
@@ -17,6 +24,28 @@ public interface IChessEngine : IAsyncDisposable
         int multiPv,
         CancellationToken cancellationToken = default,
         string? positionCommand = null);
+    Task<EngineSearchResult> SearchAsync(
+        string fen,
+        int moveTimeMs,
+        int multiPv,
+        CancellationToken cancellationToken = default,
+        string? positionCommand = null,
+        Action<CandidateMove>? onPvUpdate = null);
+    Task<EngineSearchResult> SearchOrAdoptPonderAsync(
+        string fen,
+        int moveTimeMs,
+        int multiPv,
+        string? positionCommand = null,
+        Action<CandidateMove>? onPvUpdate = null,
+        CancellationToken cancellationToken = default);
+    bool TryStartPonder(
+        string fen,
+        int moveTimeMs,
+        int multiPv,
+        string? positionCommand,
+        Action<EngineSearchResult>? onCompleted,
+        CancellationToken cancellationToken);
+    void CancelPonder();
     Task UnloadIfIdleAsync(TimeSpan maxIdle);
     Task RestartAsync(CancellationToken cancellationToken);
 }

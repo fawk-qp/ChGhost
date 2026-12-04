@@ -8,34 +8,72 @@ using ChGhost.Core.Native;
 
 namespace ChGhost.Core.Engine;
 
+internal enum SearchLifecycleState
+{
+    Idle = 0,
+    Preparing = 1,
+    Searching = 2,
+    Stopping = 3
+}
+
 public sealed class StockfishEngine : IChessEngine
 {
     private readonly string _executablePath;
     private readonly AppSettings _settings;
     private readonly IAppLogger _logger;
     private readonly SemaphoreSlim _commandLock = new(1, 1);
+    private readonly object _stdinLock = new();
+    private readonly object _ponderLock = new();
+
     private Process? _process;
     private ChildProcessJob? _job;
     private Channel<string>? _output;
     private Task? _outputReader;
+    private StreamWriter? _stdin;
     private bool _disposed;
     private int _currentMultiPv = 1;
     private DateTime _lastUsedUtc = DateTime.UtcNow;
-    private readonly object _stdinLock = new();
-    private volatile bool _isSearching;
-    private StreamWriter? _stdin;
-
-    /// <summary>Ёмкость bounded-канала stdout: обычный MultiPV-вывод Stockfish никогда не заполняет его,
-    /// но runaway-флуд битого процесса детектируется и терминируется.</summary>
-    internal const int OutputChannelCapacity = 4096;
-
-    /// <summary>Лимит длины одной строки stdout (защита от мегабайтных info-строк битых сборок).</summary>
-    internal const int MaxLineLength = 16 * 1024;
+    private SearchLifecycleState _lifecycleState = SearchLifecycleState.Idle;
+    private ActivePonderSession? _activePonder;
+    private CompletedPonderEntry? _lastCompletedPonder;
 
     private int _stdoutOverflowKillCount;
+    private int _stopCommandsSent;
+    private int _processStartCount;
 
-    /// <summary>Диагностический счётчик: сколько раз bounded-канал был переполнен и процесс движка был завершён.</summary>
+    /// <summary>Capacity of the stdout bounded channel: normal UCI search output never fills it,
+    /// while a runaway flood from a broken engine binary is detected and terminated.</summary>
+    internal const int OutputChannelCapacity = 4096;
+
+    /// <summary>Maximum length of a single stdout line (protects against multi-megabyte malformed lines).</summary>
+    internal const int MaxLineLength = 16 * 1024;
+
+    /// <summary>Diagnostic counter: how many times stdout overflow killed the engine process.</summary>
     internal int StdoutOverflowKillCount => _stdoutOverflowKillCount;
+
+    /// <summary>Diagnostic counter: how many 'stop' commands have been emitted.</summary>
+    internal int StopCommandsSent => Volatile.Read(ref _stopCommandsSent);
+
+    /// <summary>Diagnostic counter: how many times a Stockfish process has been started.</summary>
+    internal int ProcessStartCount => Volatile.Read(ref _processStartCount);
+
+    /// <summary>Diagnostic view of current UCI search lifecycle state.</summary>
+    internal SearchLifecycleState LifecycleState
+    {
+        get { lock (_stdinLock) return _lifecycleState; }
+    }
+
+    /// <summary>Optional test seam executed during the Preparing phase after 'position' and before 'go'.</summary>
+    internal Func<CancellationToken, Task>? OnBeforeGoHookForTests { get; set; }
+
+    public bool IsPonderActive
+    {
+        get
+        {
+            lock (_ponderLock)
+                return _activePonder is { IsFinished: false };
+        }
+    }
 
     public StockfishEngine(string executablePath, AppSettings settings, IAppLogger logger)
     {
@@ -67,6 +105,7 @@ public sealed class StockfishEngine : IChessEngine
 
     public async Task NewGameAsync(CancellationToken cancellationToken)
     {
+        CancelPonder();
         await _commandLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -95,24 +134,14 @@ public sealed class StockfishEngine : IChessEngine
         CancellationToken cancellationToken,
         string? positionCommand = null)
     {
-        ValidateFen(fen);
-        await _commandLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            ThrowIfDisposed();
-            (string bestMove, _) = await SearchAsync(fen, moveTimeMs, multiPv: 1, positionCommand, cancellationToken).ConfigureAwait(false);
-            return bestMove;
-        }
-        catch (Exception ex) when (IsEngineFailure(ex))
-        {
-            _logger.Error("Stockfish failed while calculating a move.", ex);
-            await StopProcessAsync(graceful: true).ConfigureAwait(false);
-            throw;
-        }
-        finally
-        {
-            _commandLock.Release();
-        }
+        EngineSearchResult result = await SearchAsync(
+            fen,
+            moveTimeMs,
+            multiPv: 1,
+            cancellationToken,
+            positionCommand,
+            onPvUpdate: null).ConfigureAwait(false);
+        return result.BestMove;
     }
 
     public async Task<IReadOnlyList<CandidateMove>> GetTopMovesAsync(
@@ -122,22 +151,45 @@ public sealed class StockfishEngine : IChessEngine
         CancellationToken cancellationToken = default,
         string? positionCommand = null)
     {
+        EngineSearchResult result = await SearchAsync(
+            fen,
+            moveTimeMs,
+            multiPv,
+            cancellationToken,
+            positionCommand,
+            onPvUpdate: null).ConfigureAwait(false);
+        return result.Candidates;
+    }
+
+    public async Task<EngineSearchResult> SearchAsync(
+        string fen,
+        int moveTimeMs,
+        int multiPv,
+        CancellationToken cancellationToken = default,
+        string? positionCommand = null,
+        Action<CandidateMove>? onPvUpdate = null)
+    {
         ValidateFen(fen);
+        cancellationToken.ThrowIfCancellationRequested();
+        CancelPonder();
+
         await _commandLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             ThrowIfDisposed();
-            (_, IReadOnlyList<CandidateMove> candidates) = await SearchAsync(
+            return await SearchCoreAsync(
                 fen,
                 moveTimeMs,
                 Math.Clamp(multiPv, 1, 6),
                 positionCommand,
-                cancellationToken).ConfigureAwait(false);
-            return candidates;
+                onPvUpdate,
+                onGoSent: null,
+                updateIdleClock: true,
+                abortToken: cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (IsEngineFailure(ex))
         {
-            _logger.Error("Stockfish failed while calculating top moves.", ex);
+            _logger.Error("Stockfish failed while searching.", ex);
             await StopProcessAsync(graceful: true).ConfigureAwait(false);
             throw;
         }
@@ -147,18 +199,230 @@ public sealed class StockfishEngine : IChessEngine
         }
     }
 
+    public async Task<EngineSearchResult> SearchOrAdoptPonderAsync(
+        string fen,
+        int moveTimeMs,
+        int multiPv,
+        string? positionCommand = null,
+        Action<CandidateMove>? onPvUpdate = null,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateFen(fen);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string resolvedPosition = ResolvePositionCommand(fen, positionCommand);
+        int clampedMultiPv = Math.Clamp(multiPv, 1, 6);
+        int clampedMoveTime = Math.Clamp(moveTimeMs, 1, 60_000);
+
+        ActivePonderSession? adoptedSession = null;
+        ActivePonderSession? mismatchSession = null;
+        CompletedPonderEntry? completedEntry = null;
+        CandidateMove? snapshotPv1 = null;
+        bool immediateEarlyStop = false;
+
+        lock (_ponderLock)
+        {
+            ThrowIfDisposed();
+
+            if (_activePonder is { IsFinished: false } active)
+            {
+                if (string.Equals(active.PositionCommand, resolvedPosition, StringComparison.Ordinal)
+                    && active.MultiPv == clampedMultiPv
+                    && active.MoveTimeMs >= clampedMoveTime)
+                {
+                    lock (active.Sync)
+                    {
+                        if (!active.IsFinished)
+                        {
+                            active.Adopted = true;
+                            active.OnPvUpdate = onPvUpdate;
+                            snapshotPv1 = active.LatestPv1;
+
+                            if (active.GoSent)
+                            {
+                                double elapsedMs = Stopwatch.GetElapsedTime(active.GoStartTimestamp).TotalMilliseconds;
+                                int remainingMs = (int)Math.Ceiling(clampedMoveTime - elapsedMs);
+                                if (remainingMs <= 0)
+                                    immediateEarlyStop = true;
+                                else if (!active.CtsDisposed)
+                                    active.StopSearchCts.CancelAfter(remainingMs);
+                            }
+                            else
+                            {
+                                active.AdoptedTargetMoveTimeMs = clampedMoveTime;
+                            }
+
+                            adoptedSession = active;
+                        }
+                    }
+                }
+                else
+                {
+                    mismatchSession = active;
+                    _activePonder = null;
+                    _lastCompletedPonder = null;
+                }
+            }
+            else if (_lastCompletedPonder is { } completed)
+            {
+                _lastCompletedPonder = null;
+                if (string.Equals(completed.PositionCommand, resolvedPosition, StringComparison.Ordinal)
+                    && completed.MultiPv == clampedMultiPv
+                    && completed.MoveTimeMs >= clampedMoveTime)
+                {
+                    completedEntry = completed;
+                }
+            }
+        }
+
+        if (completedEntry is not null)
+        {
+            _lastUsedUtc = DateTime.UtcNow;
+            CandidateMove? pv1 = completedEntry.Result.Candidates.FirstOrDefault(c => c.MultiPvIndex == 1);
+            if (pv1 is not null)
+                onPvUpdate?.Invoke(pv1);
+            return completedEntry.Result;
+        }
+
+        if (adoptedSession is not null)
+        {
+            _lastUsedUtc = DateTime.UtcNow;
+            if (snapshotPv1 is not null)
+                onPvUpdate?.Invoke(snapshotPv1);
+            if (immediateEarlyStop)
+                adoptedSession.RequestEarlyStop();
+
+            using CancellationTokenRegistration abortReg = cancellationToken.Register(() => adoptedSession.RequestAbort());
+            return await adoptedSession.Completion.Task.ConfigureAwait(false);
+        }
+
+        mismatchSession?.RequestAbort();
+
+        await _commandLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            return await SearchCoreAsync(
+                fen,
+                clampedMoveTime,
+                clampedMultiPv,
+                resolvedPosition,
+                onPvUpdate,
+                onGoSent: null,
+                updateIdleClock: true,
+                abortToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsEngineFailure(ex))
+        {
+            _logger.Error("Stockfish failed while searching.", ex);
+            await StopProcessAsync(graceful: true).ConfigureAwait(false);
+            throw;
+        }
+        finally
+        {
+            _commandLock.Release();
+        }
+    }
+
+    public bool TryStartPonder(
+        string fen,
+        int moveTimeMs,
+        int multiPv,
+        string? positionCommand,
+        Action<EngineSearchResult>? onCompleted,
+        CancellationToken cancellationToken)
+    {
+        ValidateFen(fen);
+        if (cancellationToken.IsCancellationRequested)
+            return false;
+
+        string resolvedPosition = ResolvePositionCommand(fen, positionCommand);
+        int clampedMoveTime = Math.Clamp(moveTimeMs, 1, 60_000);
+        int clampedMultiPv = Math.Clamp(multiPv, 1, 6);
+
+        ActivePonderSession? previousToCancel = null;
+        ActivePonderSession session;
+
+        lock (_ponderLock)
+        {
+            if (_disposed)
+                return false;
+
+            if (_activePonder is { IsFinished: false } existing)
+            {
+                if (string.Equals(existing.PositionCommand, resolvedPosition, StringComparison.Ordinal)
+                    && existing.MultiPv == clampedMultiPv)
+                {
+                    return false;
+                }
+
+                previousToCancel = existing;
+                _activePonder = null;
+            }
+            else if (_commandLock.CurrentCount == 0)
+            {
+                // Foreground command currently owns the engine; do not queue behind it.
+                return false;
+            }
+
+            _lastCompletedPonder = null;
+            session = new ActivePonderSession
+            {
+                Fen = fen,
+                PositionCommand = resolvedPosition,
+                MoveTimeMs = clampedMoveTime,
+                MultiPv = clampedMultiPv,
+                AbortCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken),
+                StopSearchCts = new CancellationTokenSource()
+            };
+            _activePonder = session;
+        }
+
+        previousToCancel?.RequestAbort();
+        _ = Task.Run(() => ExecutePonderSessionAsync(session, onCompleted));
+        return true;
+    }
+
+    public void CancelPonder()
+    {
+        ActivePonderSession? active;
+        lock (_ponderLock)
+        {
+            active = _activePonder;
+            _activePonder = null;
+            _lastCompletedPonder = null;
+        }
+
+        active?.RequestAbort();
+    }
+
     public async Task UnloadIfIdleAsync(TimeSpan maxIdle)
     {
         if (maxIdle <= TimeSpan.Zero)
             return;
 
+        lock (_ponderLock)
+        {
+            if (_activePonder is { IsFinished: false })
+                return;
+        }
+
         await _commandLock.WaitAsync().ConfigureAwait(false);
         try
         {
             ThrowIfDisposed();
+            lock (_ponderLock)
+            {
+                if (_activePonder is { IsFinished: false })
+                    return;
+            }
+
             Process? process = _process;
             if (process == null || process.HasExited || DateTime.UtcNow - _lastUsedUtc < maxIdle)
                 return;
+
+            lock (_ponderLock)
+                _lastCompletedPonder = null;
 
             await StopProcessAsync(graceful: true).ConfigureAwait(false);
             _logger.Info("Stockfish unloaded due to idle timeout.");
@@ -171,6 +435,7 @@ public sealed class StockfishEngine : IChessEngine
 
     public async Task RestartAsync(CancellationToken cancellationToken)
     {
+        CancelPonder();
         await _commandLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -187,6 +452,7 @@ public sealed class StockfishEngine : IChessEngine
 
     public async ValueTask DisposeAsync()
     {
+        CancelPonder();
         await _commandLock.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -197,6 +463,138 @@ public sealed class StockfishEngine : IChessEngine
         finally
         {
             _commandLock.Release();
+        }
+    }
+
+    private async Task ExecutePonderSessionAsync(
+        ActivePonderSession session,
+        Action<EngineSearchResult>? onCompleted)
+    {
+        bool lockAcquired = false;
+        try
+        {
+            await _commandLock.WaitAsync(session.AbortCts.Token).ConfigureAwait(false);
+            lockAcquired = true;
+
+            if (session.AbortCts.IsCancellationRequested || _disposed)
+                throw new OperationCanceledException(session.AbortCts.Token);
+
+            EngineSearchResult result = await SearchCoreAsync(
+                session.Fen,
+                session.MoveTimeMs,
+                session.MultiPv,
+                session.PositionCommand,
+                onPvUpdate: candidate => HandlePonderPvUpdate(session, candidate),
+                onGoSent: () => MarkPonderGoSent(session),
+                updateIdleClock: true,
+                abortToken: session.AbortCts.Token,
+                earlyStopToken: session.StopSearchCts.Token).ConfigureAwait(false);
+
+            try
+            {
+                onCompleted?.Invoke(result);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"Ponder completion callback failed: {ex.Message}");
+            }
+
+            lock (_ponderLock)
+            {
+                lock (session.Sync)
+                {
+                    session.IsFinished = true;
+                    session.OnPvUpdate = null;
+                }
+
+                if (ReferenceEquals(_activePonder, session))
+                    _activePonder = null;
+
+                if (!session.Adopted)
+                {
+                    _lastCompletedPonder = new CompletedPonderEntry(
+                        session.PositionCommand,
+                        session.MultiPv,
+                        session.MoveTimeMs,
+                        result);
+                }
+            }
+
+            session.Completion.TrySetResult(result);
+        }
+        catch (OperationCanceledException oce)
+        {
+            CleanupFailedPonderSession(session);
+            session.Completion.TrySetCanceled(oce.CancellationToken);
+        }
+        catch (Exception ex) when (IsEngineFailure(ex) || ex is ObjectDisposedException)
+        {
+            _logger.Warn($"Background ponder stopped due to engine error: {ex.Message}");
+            if (lockAcquired)
+            {
+                try { await StopProcessAsync(graceful: true).ConfigureAwait(false); } catch { }
+            }
+            CleanupFailedPonderSession(session);
+            session.Completion.TrySetException(ex);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Unexpected error in background ponder session.", ex);
+            CleanupFailedPonderSession(session);
+            session.Completion.TrySetException(ex);
+        }
+        finally
+        {
+            if (lockAcquired)
+                _commandLock.Release();
+            session.DisposeTokenSources();
+        }
+    }
+
+    private void CleanupFailedPonderSession(ActivePonderSession session)
+    {
+        lock (_ponderLock)
+        {
+            lock (session.Sync)
+            {
+                session.IsFinished = true;
+                session.OnPvUpdate = null;
+            }
+
+            if (ReferenceEquals(_activePonder, session))
+                _activePonder = null;
+        }
+    }
+
+    private static void HandlePonderPvUpdate(ActivePonderSession session, CandidateMove candidate)
+    {
+        Action<CandidateMove>? callback;
+        lock (session.Sync)
+        {
+            if (candidate.MultiPvIndex == 1
+                && (session.LatestPv1 is null || candidate.Depth >= session.LatestPv1.Depth))
+            {
+                session.LatestPv1 = candidate;
+            }
+
+            callback = session.OnPvUpdate;
+        }
+
+        callback?.Invoke(candidate);
+    }
+
+    private static void MarkPonderGoSent(ActivePonderSession session)
+    {
+        lock (session.Sync)
+        {
+            session.GoSent = true;
+            session.GoStartTimestamp = Stopwatch.GetTimestamp();
+            if (session.AdoptedTargetMoveTimeMs is int targetMs
+                && !session.IsFinished
+                && !session.CtsDisposed)
+            {
+                session.StopSearchCts.CancelAfter(Math.Clamp(targetMs, 1, 60_000));
+            }
         }
     }
 
@@ -233,6 +631,7 @@ public sealed class StockfishEngine : IChessEngine
         {
             if (!process.Start())
                 throw new InvalidOperationException("Stockfish process did not start.");
+            Interlocked.Increment(ref _processStartCount);
             job = new ChildProcessJob();
             job.Assign(process);
             _process = process;
@@ -285,85 +684,178 @@ public sealed class StockfishEngine : IChessEngine
         }
     }
 
-    private async Task<(string BestMove, IReadOnlyList<CandidateMove> Candidates)> SearchAsync(
+    private async Task<EngineSearchResult> SearchCoreAsync(
         string fen,
         int moveTimeMs,
         int multiPv,
         string? positionCommand,
-        CancellationToken cancellationToken)
+        Action<CandidateMove>? onPvUpdate,
+        Action? onGoSent,
+        bool updateIdleClock,
+        CancellationToken abortToken,
+        CancellationToken earlyStopToken = default)
     {
-        _lastUsedUtc = DateTime.UtcNow;
-        await EnsureRunningCoreAsync(cancellationToken).ConfigureAwait(false);
-        await WriteCommandAsync("isready", cancellationToken).ConfigureAwait(false);
-        await WaitForLineAsync(line => line == "readyok", cancellationToken).ConfigureAwait(false);
-        DrainOutput();
+        if (updateIdleClock)
+            _lastUsedUtc = DateTime.UtcNow;
 
-        int targetMultiPv = Math.Clamp(multiPv, 1, 6);
-        if (targetMultiPv != _currentMultiPv)
+        await EnsureRunningCoreAsync(abortToken).ConfigureAwait(false);
+
+        lock (_stdinLock)
         {
-            await WriteCommandAsync($"setoption name MultiPV value {targetMultiPv}", cancellationToken).ConfigureAwait(false);
-            _currentMultiPv = targetMultiPv;
+            ThrowIfDisposed();
+            abortToken.ThrowIfCancellationRequested();
+            _lifecycleState = SearchLifecycleState.Preparing;
         }
 
-        ValidateFen(fen);
-        await WriteCommandAsync(ResolvePositionCommand(fen, positionCommand), cancellationToken).ConfigureAwait(false);
-
-        var pvCandidates = new Dictionary<int, CandidateMove>();
-        bool receivedBestMove = false;
-        _isSearching = true;
-        using var stopReg = cancellationToken.Register(TrySendStopUnlocked);
-        string response;
         try
         {
-            WriteCommandLocked($"go movetime {Math.Clamp(moveTimeMs, 1, 60_000)}");
-            response = await WaitForLineAsync(
-                    line => line.StartsWith("bestmove ", StringComparison.Ordinal),
-                    cancellationToken,
-                    line =>
-                    {
-                        if (line.StartsWith("bestmove ", StringComparison.Ordinal))
-                            receivedBestMove = true;
-                        if (!TryParseInfoPvLine(line, out CandidateMove candidate))
-                            return;
-                        if (!pvCandidates.TryGetValue(candidate.MultiPvIndex, out CandidateMove? existing)
-                            || candidate.Depth >= existing.Depth)
-                        {
-                            pvCandidates[candidate.MultiPvIndex] = candidate;
-                        }
-                    },
-                    GetSearchTimeoutMs(moveTimeMs, _settings.CommandTimeoutMs))
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            if (!receivedBestMove)
+            bool isReadySent = false;
+            try
             {
-                TrySendStopUnlocked();
-                bool drained = await TryDrainBestMoveAfterStopAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
-                if (!drained)
+                abortToken.ThrowIfCancellationRequested();
+                WriteCommandLocked("isready");
+                isReadySent = true;
+                await WaitForLineAsync(line => line == "readyok", abortToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (isReadySent && abortToken.IsCancellationRequested)
+            {
+                bool drainedReady = await TryDrainLineAsync(
+                    line => line == "readyok",
+                    TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
+                if (!drainedReady)
                 {
-                    _logger.Warn("Stockfish не завершил поиск после stop за 500 мс — перезапуск процесса.");
+                    _logger.Warn("Stockfish did not reply readyok within 250 ms after Preparing cancellation; resetting process.");
                     KillProcessNoLock();
                 }
+                throw;
             }
-            throw;
+
+            DrainOutput();
+
+            int targetMultiPv = Math.Clamp(multiPv, 1, 6);
+            if (targetMultiPv != _currentMultiPv)
+            {
+                await WriteCommandAsync($"setoption name MultiPV value {targetMultiPv}", abortToken).ConfigureAwait(false);
+                _currentMultiPv = targetMultiPv;
+            }
+
+            ValidateFen(fen);
+            await WriteCommandAsync(ResolvePositionCommand(fen, positionCommand), abortToken).ConfigureAwait(false);
+
+            if (OnBeforeGoHookForTests is not null)
+                await OnBeforeGoHookForTests(abortToken).ConfigureAwait(false);
+
+            int clampedMoveTime = Math.Clamp(moveTimeMs, 1, 60_000);
+            var pvCandidates = new Dictionary<int, CandidateMove>();
+            bool receivedBestMove = false;
+
+            lock (_stdinLock)
+            {
+                ThrowIfDisposed();
+                abortToken.ThrowIfCancellationRequested();
+                if (_process is not { HasExited: false } || _stdin is null)
+                    throw new InvalidOperationException("Stockfish process is not running.");
+
+                _lifecycleState = SearchLifecycleState.Searching;
+                _stdin.WriteLine($"go movetime {clampedMoveTime}");
+                _stdin.Flush();
+            }
+
+            onGoSent?.Invoke();
+
+            using CancellationTokenRegistration abortReg = abortToken.Register(TrySendStop);
+            using CancellationTokenRegistration earlyStopReg = earlyStopToken.CanBeCanceled
+                ? earlyStopToken.Register(TrySendStop)
+                : default;
+
+            string response;
+            try
+            {
+                response = await WaitForLineAsync(
+                        line => line.StartsWith("bestmove ", StringComparison.Ordinal),
+                        abortToken,
+                        line =>
+                        {
+                            if (line.StartsWith("bestmove ", StringComparison.Ordinal))
+                            {
+                                receivedBestMove = true;
+                                return;
+                            }
+
+                            if (!TryParseInfoPvLine(line, out CandidateMove candidate))
+                                return;
+
+                            if (!pvCandidates.TryGetValue(candidate.MultiPvIndex, out CandidateMove? existing)
+                                || candidate.Depth >= existing.Depth)
+                            {
+                                pvCandidates[candidate.MultiPvIndex] = candidate;
+                            }
+
+                            if (candidate.MultiPvIndex == 1 && !abortToken.IsCancellationRequested)
+                                onPvUpdate?.Invoke(candidate);
+                        },
+                        GetSearchTimeoutMs(clampedMoveTime, _settings.CommandTimeoutMs))
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!receivedBestMove)
+                {
+                    TrySendStop();
+                    bool drained = await TryDrainLineAsync(
+                        line => line.StartsWith("bestmove ", StringComparison.Ordinal),
+                        TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+                    if (!drained)
+                    {
+                        _logger.Warn("Stockfish did not finish search within 500 ms after stop; restarting process.");
+                        KillProcessNoLock();
+                    }
+                }
+                throw;
+            }
+
+            (string bestMove, string? ponderMove) = ParseBestMoveResponse(response);
+            if (bestMove == "(none)")
+                return new EngineSearchResult(bestMove, null, Array.Empty<CandidateMove>());
+
+            IReadOnlyList<CandidateMove> candidates = OrderCandidatesWithAuthoritativeBestMove(
+                bestMove,
+                pvCandidates.Values,
+                ponderMove);
+            string? resolvedPonder = ponderMove ?? candidates.FirstOrDefault(c => c.MultiPvIndex == 1)?.PonderUci;
+            return new EngineSearchResult(bestMove, resolvedPonder, candidates);
         }
         finally
         {
-            _isSearching = false;
+            lock (_stdinLock)
+                _lifecycleState = SearchLifecycleState.Idle;
         }
+    }
+
+    internal static (string BestMove, string? PonderMove) ParseBestMoveResponse(string response)
+    {
+        if (string.IsNullOrWhiteSpace(response))
+            throw new InvalidDataException("Stockfish returned an empty bestmove response.");
 
         string[] parts = response.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length < 2)
+        if (parts.Length < 2 || !string.Equals(parts[0], "bestmove", StringComparison.Ordinal))
             throw new InvalidDataException($"Invalid Stockfish response: '{response}'.");
+
         string bestMove = parts[1];
         if (bestMove == "(none)")
-            return (bestMove, Array.Empty<CandidateMove>());
+            return (bestMove, null);
         if (!IsValidUciMove(bestMove))
             throw new InvalidDataException($"Invalid Stockfish bestmove: '{response}'.");
 
-        IReadOnlyList<CandidateMove> candidates = OrderCandidatesWithAuthoritativeBestMove(bestMove, pvCandidates.Values);
-        return (bestMove, candidates);
+        string? ponderMove = null;
+        if (parts.Length >= 4
+            && string.Equals(parts[2], "ponder", StringComparison.Ordinal)
+            && IsValidUciMove(parts[3]))
+        {
+            ponderMove = parts[3];
+        }
+
+        return (bestMove, ponderMove);
     }
 
     internal static (int Threads, int HashMb, IReadOnlyList<string> Commands) BuildStartupOptionCommands(
@@ -406,10 +898,15 @@ public sealed class StockfishEngine : IChessEngine
 
     internal static IReadOnlyList<CandidateMove> OrderCandidatesWithAuthoritativeBestMove(
         string bestMove,
-        IEnumerable<CandidateMove> parsedCandidates)
+        IEnumerable<CandidateMove> parsedCandidates,
+        string? authoritativePonder = null)
     {
         if (string.IsNullOrWhiteSpace(bestMove) || bestMove == "(none)")
             return Array.Empty<CandidateMove>();
+
+        string? validPonder = !string.IsNullOrWhiteSpace(authoritativePonder) && IsValidUciMove(authoritativePonder)
+            ? authoritativePonder
+            : null;
 
         List<CandidateMove> all = parsedCandidates?.ToList() ?? new List<CandidateMove>();
 
@@ -421,8 +918,12 @@ public sealed class StockfishEngine : IChessEngine
             .FirstOrDefault();
 
         CandidateMove primary = matchedBest is not null
-            ? matchedBest with { MultiPvIndex = 1 }
-            : new CandidateMove(bestMove, 0, false, 0, 1, 1);
+            ? matchedBest with
+            {
+                MultiPvIndex = 1,
+                PonderUci = matchedBest.PonderUci ?? validPonder
+            }
+            : new CandidateMove(bestMove, 0, false, 0, 1, 1, validPonder);
 
         var ordered = new List<CandidateMove>(Math.Max(1, all.Count)) { primary };
         int nextMultiPv = 2;
@@ -438,7 +939,7 @@ public sealed class StockfishEngine : IChessEngine
         return ordered;
     }
 
-    /// <summary>internal для юнит-тестирования переполнения bounded-канала stdout.</summary>
+    /// <summary>internal for unit testing bounded stdout overflow handling.</summary>
     internal async Task ReadOutputAsync(Process process, ChannelWriter<string> writer)
     {
         var lineReader = new BoundedStdoutReader(process.StandardOutput.BaseStream);
@@ -453,8 +954,6 @@ public sealed class StockfishEngine : IChessEngine
                 }
                 catch (OutputLineOverflowException)
                 {
-                    // Строка stdout превысила лимит без '\n': считаем это тем же флудом,
-                    // что и переполнение bounded-канала, и терминируем процесс.
                     Interlocked.Increment(ref _stdoutOverflowKillCount);
                     _logger.Error($"Stockfish stdout line exceeded {MaxLineLength} bytes without a newline; terminating the engine process.");
                     writer.TryComplete(new InvalidOperationException("Stockfish emitted an overlong stdout line without a newline."));
@@ -469,7 +968,6 @@ public sealed class StockfishEngine : IChessEngine
                 line = TruncateLine(line);
                 if (!writer.TryWrite(line))
                 {
-                    // Bounded-канал переполнен: движок флудит stdout быстрее, чем его кто-либо читает.
                     Interlocked.Increment(ref _stdoutOverflowKillCount);
                     _logger.Error($"Stockfish stdout overflowed the bounded buffer ({OutputChannelCapacity} lines); terminating the engine process.");
                     writer.TryComplete(new InvalidOperationException("Stockfish flooded its stdout and exceeded the bounded output buffer."));
@@ -486,12 +984,6 @@ public sealed class StockfishEngine : IChessEngine
         }
     }
 
-    /// <summary>
-    /// Завершает выходной канал после EOF stdout. internal для юнит-тестирования:
-    /// штатная остановка может освободить Process до того, как читатель дойдёт
-    /// сюда, поэтому доступ к HasExited/ExitCode не должен бросать и попадать
-    /// в лог как ложная ошибка «Error while reading Stockfish output.».
-    /// </summary>
     internal static void CompleteOutputChannel(Process process, ChannelWriter<string> writer)
     {
         int? exitCode = null;
@@ -502,8 +994,6 @@ public sealed class StockfishEngine : IChessEngine
         }
         catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException)
         {
-            // Штатная остановка уже освободила Process — код завершения недоступен,
-            // это не ошибка чтения stdout.
         }
 
         writer.TryComplete(exitCode.HasValue
@@ -514,7 +1004,6 @@ public sealed class StockfishEngine : IChessEngine
     internal static string TruncateLine(string line) =>
         string.IsNullOrEmpty(line) || line.Length <= MaxLineLength ? line : line[..MaxLineLength];
 
-    /// <summary>Потоковая строка stdout превысила MaxLineLength байт без '\n'.</summary>
     internal sealed class OutputLineOverflowException : Exception
     {
         public OutputLineOverflowException()
@@ -523,11 +1012,6 @@ public sealed class StockfishEngine : IChessEngine
         }
     }
 
-    /// <summary>
-    /// Читает stdout построчно блоками с жёстким лимитом длины строки
-    /// (StockfishEngine.MaxLineLength байт до '\n'), в отличие от
-    /// неограниченного StreamReader.ReadLineAsync.
-    /// </summary>
     internal sealed class BoundedStdoutReader
     {
         private const int ChunkSize = 8192;
@@ -543,10 +1027,6 @@ public sealed class StockfishEngine : IChessEngine
             _stream = stream;
         }
 
-        /// <summary>
-        /// Возвращает следующую строку без '\n' (хвостовой '\r' срезается),
-        /// null при EOF. Бросает OutputLineOverflowException при переполнении строки.
-        /// </summary>
         public async Task<string?> ReadLineAsync()
         {
             while (true)
@@ -627,27 +1107,38 @@ public sealed class StockfishEngine : IChessEngine
         return Task.CompletedTask;
     }
 
-    private void TrySendStopUnlocked()
+    private void TrySendStop()
     {
-        if (!_isSearching) return;
-        try
+        lock (_stdinLock)
         {
-            WriteCommandLocked("stop");
-        }
-        catch
-        {
-            // Игнорируем, если процесс уже завершился
+            if (_lifecycleState != SearchLifecycleState.Searching)
+                return;
+
+            _lifecycleState = SearchLifecycleState.Stopping;
+            if (_process is { HasExited: false } && _stdin is not null)
+            {
+                try
+                {
+                    _stdin.WriteLine("stop");
+                    _stdin.Flush();
+                    Interlocked.Increment(ref _stopCommandsSent);
+                }
+                catch
+                {
+                }
+            }
         }
     }
 
-    private async Task<bool> TryDrainBestMoveAfterStopAsync(TimeSpan timeout)
+    private async Task<bool> TryDrainLineAsync(Func<string, bool> predicate, TimeSpan timeout)
     {
         using var drainCts = new CancellationTokenSource(timeout);
         try
         {
             await WaitForLineAsync(
-                line => line.StartsWith("bestmove ", StringComparison.Ordinal),
-                drainCts.Token);
+                predicate,
+                drainCts.Token,
+                timeoutMs: (int)Math.Ceiling(timeout.TotalMilliseconds)).ConfigureAwait(false);
             return true;
         }
         catch
@@ -658,14 +1149,19 @@ public sealed class StockfishEngine : IChessEngine
 
     private void KillProcessNoLock()
     {
-        Process? process = _process;
-        ChildProcessJob? job = _job;
-        _process = null;
-        _job = null;
-        _outputReader = null;
-        _output = null;
-        _stdin = null;
-        _isSearching = false;
+        Process? process;
+        ChildProcessJob? job;
+        lock (_stdinLock)
+        {
+            process = _process;
+            job = _job;
+            _process = null;
+            _job = null;
+            _outputReader = null;
+            _output = null;
+            _stdin = null;
+            _lifecycleState = SearchLifecycleState.Idle;
+        }
 
         if (process == null)
         {
@@ -820,7 +1316,11 @@ public sealed class StockfishEngine : IChessEngine
         if (!IsValidUciMove(uci))
             return false;
 
-        candidate = new CandidateMove(uci, scoreCp, isMate, mateIn, depth, multiPv);
+        string? ponderUci = pvIndex + 2 < tokens.Length && IsValidUciMove(tokens[pvIndex + 2])
+            ? tokens[pvIndex + 2]
+            : null;
+
+        candidate = new CandidateMove(uci, scoreCp, isMate, mateIn, depth, multiPv, ponderUci);
         return true;
     }
 
@@ -859,15 +1359,21 @@ public sealed class StockfishEngine : IChessEngine
 
     private async Task StopProcessAsync(bool graceful)
     {
-        Process? process = _process;
-        ChildProcessJob? job = _job;
-        Task? outputReader = _outputReader;
-        _process = null;
-        _job = null;
-        _outputReader = null;
-        _output = null;
-        _stdin = null;
-        _isSearching = false;
+        Process? process;
+        ChildProcessJob? job;
+        Task? outputReader;
+        lock (_stdinLock)
+        {
+            process = _process;
+            job = _job;
+            outputReader = _outputReader;
+            _process = null;
+            _job = null;
+            _outputReader = null;
+            _output = null;
+            _stdin = null;
+            _lifecycleState = SearchLifecycleState.Idle;
+        }
 
         if (process == null)
         {
@@ -906,10 +1412,6 @@ public sealed class StockfishEngine : IChessEngine
         }
         finally
         {
-            // Читателя stdout дожидаемся ДО освобождения процесса: Dispose
-            // закрывает пайп stdout, и незавершённое чтение бросает
-            // ObjectDisposedException, который иначе логируется как ложная
-            // ошибка «Error while reading Stockfish output.» при штатной остановке.
             if (outputReader != null)
             {
                 try
@@ -931,4 +1433,65 @@ public sealed class StockfishEngine : IChessEngine
             or System.ComponentModel.Win32Exception or ChannelClosedException;
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    private sealed class ActivePonderSession
+    {
+        public required string Fen { get; init; }
+        public required string PositionCommand { get; init; }
+        public required int MoveTimeMs { get; init; }
+        public required int MultiPv { get; init; }
+        public required CancellationTokenSource AbortCts { get; init; }
+        public required CancellationTokenSource StopSearchCts { get; init; }
+
+        public TaskCompletionSource<EngineSearchResult> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public readonly object Sync = new();
+        public CandidateMove? LatestPv1;
+        public Action<CandidateMove>? OnPvUpdate;
+        public bool GoSent;
+        public long GoStartTimestamp;
+        public int? AdoptedTargetMoveTimeMs;
+        public bool Adopted;
+        public bool IsFinished;
+        public bool CtsDisposed;
+
+        public void RequestAbort()
+        {
+            lock (Sync)
+            {
+                if (IsFinished || CtsDisposed)
+                    return;
+                try { AbortCts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        public void RequestEarlyStop()
+        {
+            lock (Sync)
+            {
+                if (IsFinished || CtsDisposed)
+                    return;
+                try { StopSearchCts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        public void DisposeTokenSources()
+        {
+            lock (Sync)
+            {
+                if (CtsDisposed)
+                    return;
+                CtsDisposed = true;
+                try { AbortCts.Dispose(); } catch { }
+                try { StopSearchCts.Dispose(); } catch { }
+            }
+        }
+    }
+
+    private sealed record CompletedPonderEntry(
+        string PositionCommand,
+        int MultiPv,
+        int MoveTimeMs,
+        EngineSearchResult Result);
 }

@@ -20,7 +20,7 @@ public class SettingsStoreTests
         Assert.Equal(4, settings.EngineThreads);
         Assert.Equal(4, settings.EffectiveEngineThreads);
         Assert.Equal(64, settings.EngineHashMb);
-        Assert.Equal(120, settings.ScanIntervalBlitzMs);
+        Assert.Equal(35, settings.ScanIntervalBlitzMs);
         Assert.Equal(2600, settings.TargetElo);
         Assert.Equal("Auto", settings.RecognizerMode);
         Assert.Equal("models/pieces_48x48_tiny.onnx", settings.OnnxModelPath);
@@ -28,6 +28,11 @@ public class SettingsStoreTests
         Assert.Equal(3, settings.AntiDrawMultiPv);
         Assert.Equal(40, settings.MoveOverheadMs);
         Assert.Equal(string.Empty, settings.SyzygyPath);
+        Assert.True(settings.StreamingPvEnabled);
+        Assert.Equal(10, settings.StreamingMinDepth);
+        Assert.Equal(40, settings.StreamingUiThrottleMs);
+        Assert.True(settings.PonderEnabled);
+        Assert.True(settings.LazyAntiDrawMultiPv);
     }
 
     [Fact]
@@ -44,6 +49,11 @@ public class SettingsStoreTests
         settings.AntiDrawEnabled = false;
         settings.AntiDrawMultiPv = 5;
         settings.MoveOverheadMs = 55;
+        settings.StreamingPvEnabled = false;
+        settings.StreamingMinDepth = 14;
+        settings.StreamingUiThrottleMs = 75;
+        settings.PonderEnabled = false;
+        settings.LazyAntiDrawMultiPv = false;
         string tablebases = Path.Combine(directory.Path, "tablebases");
         settings.SyzygyPath = tablebases;
 
@@ -57,6 +67,11 @@ public class SettingsStoreTests
         Assert.False(loaded.AntiDrawEnabled);
         Assert.Equal(5, loaded.AntiDrawMultiPv);
         Assert.Equal(55, loaded.MoveOverheadMs);
+        Assert.False(loaded.StreamingPvEnabled);
+        Assert.Equal(14, loaded.StreamingMinDepth);
+        Assert.Equal(75, loaded.StreamingUiThrottleMs);
+        Assert.False(loaded.PonderEnabled);
+        Assert.False(loaded.LazyAntiDrawMultiPv);
         Assert.Equal(tablebases, loaded.SyzygyPath);
     }
 
@@ -99,7 +114,7 @@ public class SettingsStoreTests
         Assert.Equal(16, settings.EngineHashMb);
         Assert.Equal(10, settings.MoveTimeBlitzMs);
         Assert.Equal(60_000, settings.MoveTimeRapidMs);
-        Assert.Equal(50, settings.ScanIntervalBlitzMs);
+        Assert.Equal(20, settings.ScanIntervalBlitzMs);
         Assert.Equal(10_000, settings.ScanIntervalRapidMs);
         Assert.Equal(250, settings.CommandTimeoutMs);
     }
@@ -297,6 +312,36 @@ public class SettingsStoreTests
 
         Assert.Equal("{\"v\":2}", File.ReadAllText(path));
         Assert.False(File.Exists(path + ".tmp"));
+    }
+
+    [Theory]
+    [InlineData(-5, 1)]
+    [InlineData(0, 1)]
+    [InlineData(10, 10)]
+    [InlineData(100, 40)]
+    public void StreamingMinDepthIsClamped(int configured, int expected)
+    {
+        var settings = AppSettings.CreateDefaults();
+        settings.StreamingMinDepth = configured;
+
+        settings.Normalize();
+
+        Assert.Equal(expected, settings.StreamingMinDepth);
+    }
+
+    [Theory]
+    [InlineData(-10, 0)]
+    [InlineData(0, 0)]
+    [InlineData(40, 40)]
+    [InlineData(5000, 1000)]
+    public void StreamingUiThrottleMsIsClamped(int configured, int expected)
+    {
+        var settings = AppSettings.CreateDefaults();
+        settings.StreamingUiThrottleMs = configured;
+
+        settings.Normalize();
+
+        Assert.Equal(expected, settings.StreamingUiThrottleMs);
     }
 
     private sealed class TestLogger : IAppLogger

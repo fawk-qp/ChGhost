@@ -30,6 +30,68 @@ public static class AntiDrawMoveSelector
     public static int GetEffectiveMultiPv(AppSettings settings, bool isBlitz, bool useMultiPv) =>
         useMultiPv ? GetRequestedMultiPv(settings, isBlitz) : 1;
 
+    /// <summary>
+    /// Computes the MultiPV count for the initial pass. When LazyAntiDrawMultiPv is enabled
+    /// and neither advisor arrows nor humanized sampling require multiple lines upfront,
+    /// starts at MultiPV = 1 for maximum PV1 depth speed.
+    /// </summary>
+    public static int GetInitialMultiPv(
+        AppSettings settings,
+        bool isBlitz,
+        bool useMultiPv,
+        bool humanizerActive)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        if (!useMultiPv)
+            return 1;
+
+        if (!settings.LazyAntiDrawMultiPv)
+            return GetRequestedMultiPv(settings, isBlitz);
+
+        return humanizerActive ? Math.Clamp(settings.MultiPvCount, 1, 6) : 1;
+    }
+
+    /// <summary>
+    /// Determines whether an initial search should be expanded to AntiDrawMultiPv
+    /// due to immediate repetition, prior repetitions, or a near-draw evaluation without losing.
+    /// </summary>
+    public static bool ShouldExpandToAntiDrawMultiPv(
+        CandidateMove? primary,
+        ChessPosition? position,
+        GameHistorySession history,
+        int currentMultiPv,
+        int targetAntiDrawMultiPv)
+    {
+        ArgumentNullException.ThrowIfNull(history);
+
+        if (primary is null || position is null)
+            return false;
+
+        int clampedTarget = Math.Clamp(targetAntiDrawMultiPv, 1, 6);
+        if (currentMultiPv >= clampedTarget)
+            return false;
+
+        if (primary.EffectiveCp < 0)
+            return false;
+
+        if (history.WouldCauseThreefold(position, primary.Uci))
+            return true;
+
+        int currentOccurrences = history.GetOccurrenceCount(position);
+        if (currentOccurrences >= 2)
+            return true;
+
+        if (!primary.IsMate)
+        {
+            if (primary.ScoreCp == 0)
+                return true;
+            if (currentOccurrences >= 1 && Math.Abs(primary.ScoreCp) <= 10)
+                return true;
+        }
+
+        return false;
+    }
+
     public static bool ShouldUseStrictBestMove(
         AppSettings settings,
         bool humanizerActive,

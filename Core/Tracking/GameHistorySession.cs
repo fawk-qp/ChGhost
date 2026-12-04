@@ -90,6 +90,70 @@ public sealed class GameHistorySession
     public string BuildPositionCommand(string currentFen) =>
         UciPositionCommandBuilder.Build(currentFen, Initial, _moves);
 
+    /// <summary>
+    /// Creates an immutable snapshot of repetition keys that have already occurred at least twice,
+    /// safe for background read-only streaming checks without sharing mutable dictionary state.
+    /// </summary>
+    public IReadOnlySet<string> CreateTwiceSeenRepetitionKeys()
+    {
+        HashSet<string>? keys = null;
+        foreach (KeyValuePair<string, int> pair in _occurrences)
+        {
+            if (pair.Value >= 2)
+            {
+                keys ??= new HashSet<string>(StringComparer.Ordinal);
+                keys.Add(pair.Key);
+            }
+        }
+
+        return keys is null ? EmptyReadOnlySet.Instance : keys;
+    }
+
+    /// <summary>
+    /// Builds hypothetical position and UCI command state after applying <paramref name="ponderMoveUci"/>
+    /// to the current tracked position without mutating the active session.
+    /// </summary>
+    public bool TryBuildHypotheticalPonderContext(
+        string? ponderMoveUci,
+        out ChessPosition? predictedPosition,
+        out string? predictedPositionCommand,
+        out string? predictedRepetitionKey)
+    {
+        predictedPosition = null;
+        predictedPositionCommand = null;
+        predictedRepetitionKey = null;
+
+        if (Current is null || Initial is null || string.IsNullOrWhiteSpace(ponderMoveUci))
+            return false;
+
+        if (!ChessRules.TryApplyMove(Current, ponderMoveUci, out ChessPosition? next))
+            return false;
+
+        var hypotheticalMoves = new List<string>(_moves.Count + 1);
+        hypotheticalMoves.AddRange(_moves);
+        hypotheticalMoves.Add(ponderMoveUci);
+
+        predictedPosition = next!;
+        predictedPositionCommand = UciPositionCommandBuilder.Build(next!.ToFen(), Initial, hypotheticalMoves);
+        predictedRepetitionKey = ChessRules.GetRepetitionKey(next);
+        return true;
+    }
+
+    private sealed class EmptyReadOnlySet : IReadOnlySet<string>
+    {
+        public static EmptyReadOnlySet Instance { get; } = new();
+        public int Count => 0;
+        public bool Contains(string item) => false;
+        public bool IsProperSubsetOf(IEnumerable<string> other) => other.Any();
+        public bool IsProperSupersetOf(IEnumerable<string> other) => false;
+        public bool IsSubsetOf(IEnumerable<string> other) => true;
+        public bool IsSupersetOf(IEnumerable<string> other) => !other.Any();
+        public bool Overlaps(IEnumerable<string> other) => false;
+        public bool SetEquals(IEnumerable<string> other) => !other.Any();
+        public IEnumerator<string> GetEnumerator() => Enumerable.Empty<string>().GetEnumerator();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
     private void Anchor(ChessPosition position)
     {
         Generation++;

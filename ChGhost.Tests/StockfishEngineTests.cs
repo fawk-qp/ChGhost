@@ -60,6 +60,235 @@ public class StockfishEngineTests
     }
 
     [Fact]
+    public void TryParseInfoPvLine_ExtractsPv0AndOptionalPv1PonderMove()
+    {
+        Assert.True(StockfishEngine.TryParseInfoPvLine(
+            "info depth 14 seldepth 19 multipv 2 score cp 34 pv d2d4 d7d5 c2c4",
+            out CandidateMove withPonder));
+        Assert.Equal("d2d4", withPonder.Uci);
+        Assert.Equal("d7d5", withPonder.PonderUci);
+        Assert.Equal(14, withPonder.Depth);
+        Assert.Equal(2, withPonder.MultiPvIndex);
+
+        Assert.True(StockfishEngine.TryParseInfoPvLine(
+            "info depth 10 multipv 1 score mate 2 pv e1g1",
+            out CandidateMove singleMove));
+        Assert.Equal("e1g1", singleMove.Uci);
+        Assert.Null(singleMove.PonderUci);
+        Assert.True(singleMove.IsMate);
+    }
+
+    [Theory]
+    [InlineData("bestmove e2e4 ponder c7c5", "e2e4", "c7c5")]
+    [InlineData("bestmove e2e4", "e2e4", null)]
+    [InlineData("bestmove e7e8q ponder invalid!", "e7e8q", null)]
+    [InlineData("bestmove (none)", "(none)", null)]
+    public void ParseBestMoveResponse_ExtractsBestMoveAndValidPonder(
+        string response,
+        string expectedBest,
+        string? expectedPonder)
+    {
+        (string best, string? ponder) = StockfishEngine.ParseBestMoveResponse(response);
+        Assert.Equal(expectedBest, best);
+        Assert.Equal(expectedPonder, ponder);
+    }
+
+    [Fact]
+    public async Task CancellationDuringPreparingDoesNotSendStopOrKillProcessAndNextSearchSucceeds()
+    {
+        string? enginePath = FindStockfishExecutable();
+        if (enginePath is null)
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("CHGHOST_REQUIRE_STOCKFISH"), "1", StringComparison.Ordinal))
+                Assert.Fail("CHGHOST_REQUIRE_STOCKFISH=1 is set, but stockfish.exe was not found.");
+            return;
+        }
+
+        const string fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        await using var engine = new StockfishEngine(enginePath, AppSettings.CreateDefaults(), new TestLogger());
+        await engine.EnsureRunningAsync(CancellationToken.None);
+        Assert.Equal(1, engine.ProcessStartCount);
+
+        using var preparingCts = new CancellationTokenSource();
+        engine.OnBeforeGoHookForTests = _ =>
+        {
+            preparingCts.Cancel();
+            return Task.CompletedTask;
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            engine.SearchAsync(fen, 200, 1, preparingCts.Token));
+
+        engine.OnBeforeGoHookForTests = null;
+        Assert.Equal(0, engine.StopCommandsSent);
+        Assert.Equal(SearchLifecycleState.Idle, engine.LifecycleState);
+        Assert.Equal(1, engine.ProcessStartCount);
+
+        EngineSearchResult followUp = await engine
+            .SearchAsync(fen, 120, 1, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotEqual("(none)", followUp.BestMove);
+        Assert.Equal(1, engine.ProcessStartCount);
+    }
+
+    [Fact]
+    public async Task PonderAdopt_StreamsLatestPv1ImmediatelyAndCompletesPostSearch()
+    {
+        string? enginePath = FindStockfishExecutable();
+        if (enginePath is null)
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("CHGHOST_REQUIRE_STOCKFISH"), "1", StringComparison.Ordinal))
+                Assert.Fail("CHGHOST_REQUIRE_STOCKFISH=1 is set, but stockfish.exe was not found.");
+            return;
+        }
+
+        const string fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        const string posCmd = "position startpos moves e2e4";
+        await using var engine = new StockfishEngine(enginePath, AppSettings.CreateDefaults(), new TestLogger());
+        await engine.EnsureRunningAsync(CancellationToken.None);
+
+        Assert.True(engine.TryStartPonder(fen, 2000, 1, posCmd, onCompleted: null, CancellationToken.None));
+        await Task.Delay(180);
+
+        var adoptedUpdates = new List<CandidateMove>();
+        EngineSearchResult result = await engine.SearchOrAdoptPonderAsync(
+            fen,
+            moveTimeMs: 120,
+            multiPv: 1,
+            positionCommand: posCmd,
+            onPvUpdate: c => { lock (adoptedUpdates) adoptedUpdates.Add(c); },
+            cancellationToken: CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.NotEqual("(none)", result.BestMove);
+        Assert.NotEmpty(adoptedUpdates);
+        Assert.Equal(SearchLifecycleState.Idle, engine.LifecycleState);
+        Assert.False(engine.IsPonderActive);
+    }
+
+    [Fact]
+    public async Task PonderAdopt_FeedsStreamingArrowGateImmediatelyAndStopsWhenElapsedExceedsBudget()
+    {
+        string? enginePath = FindStockfishExecutable();
+        if (enginePath is null)
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("CHGHOST_REQUIRE_STOCKFISH"), "1", StringComparison.Ordinal))
+                Assert.Fail("CHGHOST_REQUIRE_STOCKFISH=1 is set, but stockfish.exe was not found.");
+            return;
+        }
+
+        const string fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        const string posCmd = "position startpos moves e2e4";
+        await using var engine = new StockfishEngine(enginePath, AppSettings.CreateDefaults(), new TestLogger());
+        await engine.EnsureRunningAsync(CancellationToken.None);
+
+        // Start a long ponder (5000ms) and wait ~220ms so depth >= 10 is already accumulated.
+        Assert.True(engine.TryStartPonder(fen, 5000, 1, posCmd, onCompleted: null, CancellationToken.None));
+        await Task.Delay(220);
+
+        long generationId = 1;
+        var gate = new StreamingArrowGate(
+            generationId,
+            () => generationId,
+            enabled: true,
+            minDepth: 6,
+            throttleMs: 40,
+            suppressForPacing: false,
+            antiDrawActive: true,
+            position: null,
+            twiceSeenRepetitionKeys: null);
+
+        var immediateDecisions = new List<StreamingArrowDecision>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        EngineSearchResult result = await engine.SearchOrAdoptPonderAsync(
+            fen,
+            moveTimeMs: 100, // Already elapsed (~220ms >= 100ms) -> must trigger immediate stop.
+            multiPv: 1,
+            positionCommand: posCmd,
+            onPvUpdate: c =>
+            {
+                StreamingArrowDecision decision = gate.TryAccept(c);
+                if (decision.ShouldDisplay)
+                {
+                    lock (immediateDecisions)
+                        immediateDecisions.Add(decision);
+                }
+            },
+            cancellationToken: CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3));
+        sw.Stop();
+
+        Assert.NotEqual("(none)", result.BestMove);
+        Assert.NotEmpty(immediateDecisions);
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"Expected fast stop after adopt, took {sw.ElapsedMilliseconds}ms");
+    }
+
+    [Fact]
+    public async Task UnloadIfIdleAsync_SkipsWhilePonderIsActive()
+    {
+        string? enginePath = FindStockfishExecutable();
+        if (enginePath is null)
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("CHGHOST_REQUIRE_STOCKFISH"), "1", StringComparison.Ordinal))
+                Assert.Fail("CHGHOST_REQUIRE_STOCKFISH=1 is set, but stockfish.exe was not found.");
+            return;
+        }
+
+        const string fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        await using var engine = new StockfishEngine(enginePath, AppSettings.CreateDefaults(), new TestLogger());
+        await engine.EnsureRunningAsync(CancellationToken.None);
+
+        Assert.True(engine.TryStartPonder(fen, 1500, 1, "position startpos moves e2e4", onCompleted: null, CancellationToken.None));
+        await Task.Delay(50);
+        Assert.True(engine.IsPonderActive);
+
+        // Even with a tiny idle threshold, UnloadIfIdleAsync must not interrupt active ponder.
+        await engine.UnloadIfIdleAsync(TimeSpan.FromMilliseconds(1));
+        Assert.True(engine.IsPonderActive);
+        Assert.Equal(1, engine.ProcessStartCount);
+
+        engine.CancelPonder();
+        await Task.Delay(120);
+        Assert.False(engine.IsPonderActive);
+
+        // Once ponder is inactive and idle threshold elapses, engine unloads cleanly.
+        await engine.UnloadIfIdleAsync(TimeSpan.FromMilliseconds(1));
+        EngineSearchResult restarted = await engine.SearchAsync(fen, 80, 1, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotEqual("(none)", restarted.BestMove);
+        Assert.Equal(2, engine.ProcessStartCount);
+    }
+
+    [Fact]
+    public async Task PonderMiss_PreemptsActivePonderCleanlyAndSearchesNewPosition()
+    {
+        string? enginePath = FindStockfishExecutable();
+        if (enginePath is null)
+        {
+            if (string.Equals(Environment.GetEnvironmentVariable("CHGHOST_REQUIRE_STOCKFISH"), "1", StringComparison.Ordinal))
+                Assert.Fail("CHGHOST_REQUIRE_STOCKFISH=1 is set, but stockfish.exe was not found.");
+            return;
+        }
+
+        const string ponderFen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        const string actualFen = "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1";
+        await using var engine = new StockfishEngine(enginePath, AppSettings.CreateDefaults(), new TestLogger());
+        await engine.EnsureRunningAsync(CancellationToken.None);
+
+        Assert.True(engine.TryStartPonder(ponderFen, 5000, 1, "position startpos moves e2e4", onCompleted: null, CancellationToken.None));
+        await Task.Delay(120);
+
+        EngineSearchResult result = await engine.SearchOrAdoptPonderAsync(
+            actualFen,
+            moveTimeMs: 120,
+            multiPv: 1,
+            positionCommand: "position startpos moves d2d4",
+            onPvUpdate: null,
+            cancellationToken: CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.NotEqual("(none)", result.BestMove);
+        Assert.Equal(1, engine.ProcessStartCount);
+        Assert.Equal(SearchLifecycleState.Idle, engine.LifecycleState);
+    }
+
+    [Fact]
     public async Task DisposeAsyncCompletesWithoutAStartedProcess()
     {
         string missingPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "stockfish.exe");

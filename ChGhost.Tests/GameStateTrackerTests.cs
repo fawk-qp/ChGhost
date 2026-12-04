@@ -705,6 +705,43 @@ public class GameStateTrackerTests
     }
 
     [Fact]
+    public void BlitzMinTransitionDwellConfirmsThirdFrameAt35MsIntervalsWithoutFourthTick()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero));
+        var tracker = new GameStateTracker(
+            clock,
+            GameStateTracker.GetRequiredStableFrames(isBlitzMode: true),
+            GameStateTracker.GetMinTransitionDwell(isBlitzMode: true));
+
+        Assert.Equal(TimeSpan.FromMilliseconds(65), GameStateTracker.BlitzMinTransitionDwell);
+        Assert.Equal(TimeSpan.FromMilliseconds(65), tracker.MinTransitionDwell);
+
+        char[,] initial = Board((7, 4, 'K'), (0, 4, 'k'), (0, 0, 'r'), (7, 0, 'R'));
+        char[,] slideMid = Board((7, 4, 'K'), (0, 4, 'k'), (1, 0, 'r'), (7, 0, 'R'));
+        char[,] settled = Board((7, 4, 'K'), (0, 4, 'k'), (3, 0, 'r'), (7, 0, 'R'));
+
+        tracker.Update(Recognize(initial), forceCalculate: true, playAsBlack: false);
+
+        // Two intermediate animation frames 35ms apart remain debounced (streak < 3 and dwell < 65ms).
+        Assert.True(tracker.Update(Recognize(slideMid), forceCalculate: false, playAsBlack: false).IsDebounced);
+        clock.Advance(TimeSpan.FromMilliseconds(35));
+        Assert.True(tracker.Update(Recognize(slideMid), forceCalculate: false, playAsBlack: false).IsDebounced);
+
+        // Settled move confirms directly on frame 3 at t+70ms (>= 65ms dwell) without a 4th tick.
+        clock.Advance(TimeSpan.FromMilliseconds(35));
+        Assert.True(tracker.Update(Recognize(settled), forceCalculate: false, playAsBlack: false).IsDebounced);
+        clock.Advance(TimeSpan.FromMilliseconds(35));
+        Assert.True(tracker.Update(Recognize(settled), forceCalculate: false, playAsBlack: false).IsDebounced);
+        clock.Advance(TimeSpan.FromMilliseconds(35));
+        TrackingUpdate thirdFrame = tracker.Update(Recognize(settled), forceCalculate: false, playAsBlack: false);
+
+        Assert.False(thirdFrame.IsDebounced);
+        Assert.True(thirdFrame.ShouldCalculateMove);
+        Assert.Equal('r', thirdFrame.Grid[3, 0]);
+        Assert.Equal('1', thirdFrame.Grid[1, 0]);
+    }
+
+    [Fact]
     public void LoggedKnightMaterializationIsDebouncedUntilFifthFrame()
     {
         AssertImpossibleMaterialGrowthWaitsForFifthFrame(

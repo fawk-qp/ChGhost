@@ -8,6 +8,7 @@ public sealed class GameStateTracker
     public const int DefaultRequiredStableFrames = 3;
     public const int RapidRequiredStableFrames = 2;
     public static readonly TimeSpan DefaultMinTransitionDwell = TimeSpan.FromMilliseconds(220);
+    public static readonly TimeSpan BlitzMinTransitionDwell = TimeSpan.FromMilliseconds(65);
     internal const double UncertainTransitionMinConfidence = 0.55;
     internal const double UncertainTransitionMeanConfidence = 0.80;
 
@@ -16,7 +17,7 @@ public sealed class GameStateTracker
 
     private readonly TimeProvider _timeProvider;
     private int _requiredStableFrames;
-    private readonly TimeSpan _minTransitionDwell;
+    private TimeSpan _minTransitionDwell;
 
     private char[,]? _confirmedGrid;
     private string _pendingRawFen = "";
@@ -40,13 +41,25 @@ public sealed class GameStateTracker
     }
 
     public int RequiredStableFrames => _requiredStableFrames;
+    public TimeSpan MinTransitionDwell => _minTransitionDwell;
+    public bool HasPendingTransition => !string.IsNullOrEmpty(_pendingRawFen) && _pendingRawStreak > 0;
 
     public static int GetRequiredStableFrames(bool isBlitzMode) =>
         isBlitzMode ? DefaultRequiredStableFrames : RapidRequiredStableFrames;
 
+    public static TimeSpan GetMinTransitionDwell(bool isBlitzMode) =>
+        isBlitzMode ? BlitzMinTransitionDwell : DefaultMinTransitionDwell;
+
     public void SetRequiredStableFrames(int requiredStableFrames)
     {
         _requiredStableFrames = Math.Max(1, requiredStableFrames);
+    }
+
+    public void SetMinTransitionDwell(TimeSpan minTransitionDwell)
+    {
+        _minTransitionDwell = minTransitionDwell > TimeSpan.Zero
+            ? minTransitionDwell
+            : TimeSpan.Zero;
     }
 
     public void Reset()

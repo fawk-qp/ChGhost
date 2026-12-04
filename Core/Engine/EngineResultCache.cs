@@ -23,7 +23,8 @@ internal sealed record EngineResultCacheKey(
     int ActiveProfile,
     bool IsBlitzTurboMode,
     string PositionCommand = "",
-    string HistorySignature = "")
+    string HistorySignature = "",
+    bool LazyAntiDrawMultiPv = true)
 {
     public static EngineResultCacheKey BuildKey(
         string fullFen,
@@ -56,7 +57,8 @@ internal sealed record EngineResultCacheKey(
             activeProfile,
             isBlitzTurboMode,
             positionCommand,
-            historySignature);
+            historySignature,
+            settings.LazyAntiDrawMultiPv);
     }
 }
 
