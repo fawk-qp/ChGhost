@@ -129,7 +129,8 @@ public class ChessHistoryTrackerTests
         char[,] afterE4 = Move(start, 6, 4, 4, 4);
         tracker.Update(afterE4);
 
-        char[,] skipped = Move(Move(afterE4, 0, 6, 2, 5), 7, 6, 5, 5);
+        // Skip 3 plies (1... Nf6 2. Nf3 Nc6) so history cannot bridge the gap.
+        char[,] skipped = Move(Move(Move(afterE4, 0, 6, 2, 5), 7, 6, 5, 5), 0, 1, 2, 2);
         ChessHistorySnapshot snapshot = tracker.Update(skipped);
         Assert.Equal("-", snapshot.EnPassantTarget);
         Assert.Equal(0, snapshot.HalfmoveClock);
@@ -286,8 +287,8 @@ public class ChessHistoryTrackerTests
         Assert.Equal(HistoryConfidence.Tracked, bothReturned.Confidence);
         Assert.True(bothReturned.WhiteToMove);
 
-        // Skipped halfmoves -> Unknown -> null
-        char[,] skipped = Move(Move(returnedStart, 6, 4, 4, 4), 1, 4, 3, 4);
+        // Skipped 3+ halfmoves (1. e4 e5 2. Nf3) -> Unknown -> null
+        char[,] skipped = Move(Move(Move(returnedStart, 6, 4, 4, 4), 1, 4, 3, 4), 7, 6, 5, 5);
         ChessHistorySnapshot unknownSnap = tracker.Update(skipped);
         Assert.Equal(HistoryConfidence.Unknown, unknownSnap.Confidence);
         Assert.Null(unknownSnap.WhiteToMove);

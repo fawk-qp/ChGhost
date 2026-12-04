@@ -291,9 +291,100 @@ public sealed class PonderAndLazyAntiDrawTests
         Assert.Equal("fen", MainWindow.ClassifyHistoryTelemetry("position fen 8/R7/8/4k3/8/3K4/8/8 w - - 0 1"));
     }
 
+    [Fact]
+    public void PawnPromotionFollowedByFastReplyPreservesMoveHistoryAndIncrementsFullmove()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 20, 28, 0, TimeSpan.Zero));
+        var tracker = new GameStateTracker(
+            clock,
+            GameStateTracker.GetRequiredStableFrames(isBlitzMode: true),
+            GameStateTracker.GetMinTransitionDwell(isBlitzMode: true));
+        var history = new GameHistorySession();
+
+        // Advance from standard start through a pawn promotion (with immediate opponent reply)
+        // and verify subsequent moves keep hist=moves and increment fullmove cleanly.
+        ChessPosition pos = Parse(ChessPosition.StandardStartFen);
+        string[] line =
+        {
+            "a2a4", "h7h5",
+            "a4a5", "h5h4",
+            "a5a6", "h4h3",
+            "a6b7", "h3g2"
+        };
+
+        void FeedBoard(ChessPosition p, bool force = false)
+        {
+            var scores = new double[8, 8, 13];
+            var recognition = new BoardRecognitionResult(p.Grid, scores, new double[8, 8], GameStateTracker.GridToFen(p.Grid), 0.99, 0.99);
+            TrackingUpdate update;
+            if (force)
+            {
+                update = tracker.Update(recognition, forceCalculate: true, playAsBlack: false);
+            }
+            else
+            {
+                tracker.Update(recognition, forceCalculate: false, playAsBlack: false);
+                clock.Advance(TimeSpan.FromMilliseconds(35));
+                tracker.Update(recognition, forceCalculate: false, playAsBlack: false);
+                clock.Advance(TimeSpan.FromMilliseconds(35));
+                update = tracker.Update(recognition, forceCalculate: false, playAsBlack: false);
+            }
+            Assert.False(update.IsDebounced);
+            string fullFen = MainWindow.BuildFullFen(update, playAsBlack: false);
+            history.Update(fullFen);
+        }
+
+        FeedBoard(pos, force: true);
+        foreach (string move in line)
+        {
+            Assert.True(ChessRules.TryApplyMove(pos, move, out ChessPosition? next));
+            pos = next!;
+            FeedBoard(pos);
+        }
+
+        int generationBeforePromotion = history.Generation;
+        Assert.Equal(5, history.Current!.FullmoveNumber);
+
+        // White promotes b7a8q AND Black immediately replies e7e6 in a single scan interval (2 plies).
+        Assert.True(ChessRules.TryApplyMove(pos, "b7a8q", out ChessPosition? afterPromo));
+        Assert.True(ChessRules.TryApplyMove(afterPromo!, "e7e6", out ChessPosition? afterReply));
+        pos = afterReply!;
+        FeedBoard(pos);
+
+        Assert.Equal(generationBeforePromotion, history.Generation);
+        Assert.Equal(6, history.Current!.FullmoveNumber);
+        Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry(history.BuildPositionCommand(history.Current.ToFen())));
+        Assert.Contains("b7a8q e7e6", history.BuildPositionCommand(history.Current.ToFen()));
+
+        // Subsequent moves continue incrementing fullmove cleanly without sticking.
+        Assert.True(ChessRules.TryApplyMove(pos, "a8a7", out ChessPosition? move6White));
+        pos = move6White!;
+        FeedBoard(pos);
+        Assert.Equal(6, history.Current!.FullmoveNumber);
+
+        Assert.True(ChessRules.TryApplyMove(pos, "g8f6", out ChessPosition? move6Black));
+        pos = move6Black!;
+        FeedBoard(pos);
+        Assert.Equal(7, history.Current!.FullmoveNumber);
+        Assert.Equal("moves", MainWindow.ClassifyHistoryTelemetry(history.BuildPositionCommand(history.Current.ToFen())));
+
+        // Verify BlitzMoveTimeCalculator still sees the preserved generation/winning score if applicable.
+        var settings = AppSettings.CreateDefaults();
+        settings.MoveTimeBlitzMs = 320;
+        Assert.Equal(208, BlitzMoveTimeCalculator.Calculate(settings, isBlitz: true, pos, legalMoveCount: 30, reliableFullmoveNumber: 7, lastEvaluationSwingCp: 10, previousSideToMoveCp: 700));
+    }
+
     private static ChessPosition Parse(string fen)
     {
         Assert.True(ChessPosition.TryParse(fen, out ChessPosition? pos));
         return pos!;
+    }
+
+    private sealed class TestTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _utcNow;
+        public TestTimeProvider(DateTimeOffset start) => _utcNow = start;
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+        public void Advance(TimeSpan delta) => _utcNow = _utcNow.Add(delta);
     }
 }

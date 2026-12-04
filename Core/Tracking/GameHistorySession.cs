@@ -65,6 +65,22 @@ public sealed class GameHistorySession
 
         if (matchedMove is null || matchedPosition is null)
         {
+            if (recognized!.WhiteToMove == Current.WhiteToMove
+                && TryMatchTwoPlyTransition(
+                    Current,
+                    recognized,
+                    out string? firstMove,
+                    out ChessPosition? midPosition,
+                    out string? secondMove))
+            {
+                _moves.Add(firstMove!);
+                AddOccurrence(midPosition!);
+                _moves.Add(secondMove!);
+                Current = recognized;
+                AddOccurrence(Current);
+                return;
+            }
+
             Anchor(recognized!);
             return;
         }
@@ -152,6 +168,78 @@ public sealed class GameHistorySession
         public bool SetEquals(IEnumerable<string> other) => !other.Any();
         public IEnumerator<string> GetEnumerator() => Enumerable.Empty<string>().GetEnumerator();
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private static bool TryMatchTwoPlyTransition(
+        ChessPosition current,
+        ChessPosition recognized,
+        out string? firstMove,
+        out ChessPosition? midPosition,
+        out string? secondMove)
+    {
+        firstMove = null;
+        midPosition = null;
+        secondMove = null;
+
+        if (CountDiffSquares(current.Grid, recognized.Grid) is < 2 or > 8)
+            return false;
+
+        string? foundFirst = null;
+        ChessPosition? foundMid = null;
+        string? foundSecond = null;
+
+        foreach (string m1 in ChessRules.GetLegalMoves(current))
+        {
+            if (!ChessRules.TryApplyMove(current, m1, out ChessPosition? mid))
+                continue;
+            if (CountDiffSquares(mid!.Grid, recognized.Grid) > 4)
+                continue;
+
+            foreach (string m2 in ChessRules.GetLegalMoves(mid))
+            {
+                if (!ChessRules.TryApplyMove(mid, m2, out ChessPosition? next))
+                    continue;
+                if (!GridsEqual(next!.Grid, recognized.Grid)
+                    || !ChessRules.HasSamePosition(next, recognized))
+                {
+                    continue;
+                }
+
+                if (foundFirst is not null)
+                    return false;
+
+                foundFirst = m1;
+                foundMid = mid;
+                foundSecond = m2;
+            }
+        }
+
+        if (foundFirst is null || foundMid is null || foundSecond is null)
+            return false;
+
+        firstMove = foundFirst;
+        midPosition = foundMid;
+        secondMove = foundSecond;
+        return true;
+    }
+
+    private static int CountDiffSquares(char[,] a, char[,] b)
+    {
+        int diff = 0;
+        for (int r = 0; r < 8; r++)
+            for (int c = 0; c < 8; c++)
+                if (a[r, c] != b[r, c])
+                    diff++;
+        return diff;
+    }
+
+    private static bool GridsEqual(char[,] a, char[,] b)
+    {
+        for (int r = 0; r < 8; r++)
+            for (int c = 0; c < 8; c++)
+                if (a[r, c] != b[r, c])
+                    return false;
+        return true;
     }
 
     private void Anchor(ChessPosition position)

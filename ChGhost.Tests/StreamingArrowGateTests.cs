@@ -202,6 +202,37 @@ public sealed class StreamingArrowGateTests
         Assert.Equal("d2d4", escaped.MoveUci);
     }
 
+    [Fact]
+    public void MultiPvOneSafeguard_SwitchesWhenNewLeaderPersistsTwoConsecutiveDepthsOrDepthAdvancesByThree()
+    {
+        var clock = new TestTimeProvider(new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero));
+        long gen = 1;
+        var gate = CreateGate(() => gen, minDepth: 14, throttleMs: 40, timeProvider: clock, switchHysteresisCp: 25);
+
+        // Depth 14: blunder move A (+80 cp) is displayed first.
+        Assert.True(gate.TryAccept(new CandidateMove("e2e4", 80, false, 0, 14, 1)).ShouldDisplay);
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+
+        // Depth 15: Stockfish discovers A is bad and switches PV1 to safer move B (+70 cp, -10 cp vs stale A).
+        // Single depth below hysteresis still holds A.
+        Assert.False(gate.TryAccept(new CandidateMove("d2d4", 70, false, 0, 15, 1)).ShouldDisplay);
+        Assert.Equal(0, gate.ArrowChangesCount);
+
+        // Depth 16: B remains PV1 leader for a second consecutive deeper depth -> safe exit switches to B.
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+        StreamingArrowDecision confirmedLeader = gate.TryAccept(new CandidateMove("d2d4", 70, false, 0, 16, 1));
+        Assert.True(confirmedLeader.ShouldDisplay);
+        Assert.Equal("d2d4", confirmedLeader.MoveUci);
+        Assert.Equal(1, gate.ArrowChangesCount);
+
+        // Depth 19 (>= +3 depths from depth 16): even a new candidate C (+65 cp) switches immediately.
+        clock.Advance(TimeSpan.FromMilliseconds(100));
+        StreamingArrowDecision depthJumpSwitch = gate.TryAccept(new CandidateMove("c2c4", 65, false, 0, 19, 1));
+        Assert.True(depthJumpSwitch.ShouldDisplay);
+        Assert.Equal("c2c4", depthJumpSwitch.MoveUci);
+        Assert.Equal(2, gate.ArrowChangesCount);
+    }
+
     private static StreamingArrowGate CreateGate(
         Func<long> readGen,
         long generationId = 1,

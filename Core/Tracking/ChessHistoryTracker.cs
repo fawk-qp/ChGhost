@@ -1,3 +1,5 @@
+using ChGhost.Core.Chess;
+
 namespace ChGhost.Core.Tracking;
 
 public enum HistoryConfidence
@@ -116,6 +118,7 @@ public sealed class ChessHistoryTracker
         }
 
         // 2. Обновление прав рокировки по подтверждённому стабильному кадру
+        CastlingMask previousCastling = _castling;
         SyncCastlingWithBoard(stableGrid);
         foreach (var ch in changes)
         {
@@ -160,9 +163,19 @@ public sealed class ChessHistoryTracker
                 }
             }
         }
+        else if (_confidence == HistoryConfidence.Tracked
+            && TryClassifyTwoMoves(_prevGrid, previousCastling, stableGrid, out ChessPosition? afterTwoPlies))
+        {
+            // Два полухода за один интервал (например, быстрый ответ движка сразу после превращения пешки).
+            _castling = ParseCastlingMask(afterTwoPlies!.CastlingRights);
+            _enPassant = afterTwoPlies.EnPassantTarget;
+            _halfmoveClock = afterTwoPlies.HalfmoveClock;
+            _fullmoveNumber = afterTwoPlies.FullmoveNumber;
+            _lastMoverIsWhite = !afterTwoPlies.WhiteToMove;
+        }
         else
         {
-            // Пропущено несколько полуходов (например, быстрый премув) — не придумываем счётчики
+            // Пропущено 3+ полуходов или нелегальный переход — не придумываем счётчики
             _enPassant = "-";
             _halfmoveClock = 0;
             _confidence = HistoryConfidence.Unknown;
@@ -411,6 +424,83 @@ public sealed class ChessHistoryTracker
             for (int c = 0; c < 8; c++)
                 if (g[r, c] != StartRows[r][c]) return false;
         return true;
+    }
+
+    private bool TryClassifyTwoMoves(
+        char[,] previousGrid,
+        CastlingMask previousCastling,
+        char[,] targetGrid,
+        out ChessPosition? afterTwoPlies)
+    {
+        afterTwoPlies = null;
+        if (CountDiffSquares(previousGrid, targetGrid) is < 2 or > 8)
+            return false;
+
+        var currentPos = new ChessPosition
+        {
+            Grid = CloneGrid(previousGrid),
+            WhiteToMove = _lastMoverIsWhite.HasValue ? !_lastMoverIsWhite.Value : true,
+            CastlingRights = FormatCastlingMask(previousCastling),
+            EnPassantTarget = _enPassant,
+            HalfmoveClock = _halfmoveClock,
+            FullmoveNumber = _fullmoveNumber
+        };
+
+        ChessPosition? matched = null;
+        foreach (string firstMove in ChessRules.GetLegalMoves(currentPos))
+        {
+            if (!ChessRules.TryApplyMove(currentPos, firstMove, out ChessPosition? mid))
+                continue;
+            if (CountDiffSquares(mid!.Grid, targetGrid) > 4)
+                continue;
+
+            foreach (string secondMove in ChessRules.GetLegalMoves(mid))
+            {
+                if (!ChessRules.TryApplyMove(mid, secondMove, out ChessPosition? after))
+                    continue;
+                if (!GridsEqual(after!.Grid, targetGrid))
+                    continue;
+
+                if (matched is not null)
+                    return false;
+                matched = after;
+            }
+        }
+
+        if (matched is null)
+            return false;
+
+        afterTwoPlies = matched;
+        return true;
+    }
+
+    private static string FormatCastlingMask(CastlingMask mask) =>
+        mask == CastlingMask.None
+            ? "-"
+            : string.Concat(
+                (mask & CastlingMask.WhiteKingSide) != 0 ? "K" : "",
+                (mask & CastlingMask.WhiteQueenSide) != 0 ? "Q" : "",
+                (mask & CastlingMask.BlackKingSide) != 0 ? "k" : "",
+                (mask & CastlingMask.BlackQueenSide) != 0 ? "q" : "");
+
+    private static CastlingMask ParseCastlingMask(string rights)
+    {
+        CastlingMask mask = CastlingMask.None;
+        if (rights.Contains('K', StringComparison.Ordinal)) mask |= CastlingMask.WhiteKingSide;
+        if (rights.Contains('Q', StringComparison.Ordinal)) mask |= CastlingMask.WhiteQueenSide;
+        if (rights.Contains('k', StringComparison.Ordinal)) mask |= CastlingMask.BlackKingSide;
+        if (rights.Contains('q', StringComparison.Ordinal)) mask |= CastlingMask.BlackQueenSide;
+        return mask;
+    }
+
+    private static int CountDiffSquares(char[,] a, char[,] b)
+    {
+        int diff = 0;
+        for (int r = 0; r < 8; r++)
+            for (int c = 0; c < 8; c++)
+                if (a[r, c] != b[r, c])
+                    diff++;
+        return diff;
     }
 
     private static List<CellChange> CollectChanges(char[,] prev, char[,] curr)

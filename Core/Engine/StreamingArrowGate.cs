@@ -35,6 +35,9 @@ public sealed class StreamingArrowGate
     private bool _hasDispatched;
     private bool _finalized;
     private int _arrowChangesCount;
+    private string? _pendingSwitchUci;
+    private int _pendingSwitchLastDepth = -1;
+    private int _pendingSwitchCount;
 
     public StreamingArrowGate(
         long generationId,
@@ -118,14 +121,32 @@ public sealed class StreamingArrowGate
             {
                 if (candidate.Depth >= _lastDisplayedCandidate.Depth)
                     _lastDisplayedCandidate = candidate;
+                ResetPendingSwitch();
                 return new StreamingArrowDecision(false, null, candidate.Depth);
+            }
+
+            if (string.Equals(_pendingSwitchUci, candidate.Uci, StringComparison.OrdinalIgnoreCase))
+            {
+                if (candidate.Depth > _pendingSwitchLastDepth)
+                {
+                    _pendingSwitchLastDepth = candidate.Depth;
+                    _pendingSwitchCount++;
+                }
+            }
+            else
+            {
+                _pendingSwitchUci = candidate.Uci;
+                _pendingSwitchLastDepth = candidate.Depth;
+                _pendingSwitchCount = 1;
             }
 
             (bool shouldSwitch, bool bypassThrottle) = EvaluateSwitch(
                 _lastDisplayedCandidate,
                 candidate,
                 _switchHysteresisCp);
-            if (!shouldSwitch)
+            bool depthSafeguard = candidate.Depth - _lastDisplayedCandidate.Depth >= 3
+                || _pendingSwitchCount >= 2;
+            if (!shouldSwitch && !depthSafeguard)
                 return new StreamingArrowDecision(false, null, candidate.Depth);
 
             if (!bypassThrottle && _throttleMs > 0
@@ -137,8 +158,16 @@ public sealed class StreamingArrowGate
             _lastDisplayedCandidate = candidate;
             _lastDispatchUtc = now;
             _arrowChangesCount++;
+            ResetPendingSwitch();
             return new StreamingArrowDecision(true, candidate.Uci, candidate.Depth);
         }
+    }
+
+    private void ResetPendingSwitch()
+    {
+        _pendingSwitchUci = null;
+        _pendingSwitchLastDepth = -1;
+        _pendingSwitchCount = 0;
     }
 
     private static (bool ShouldSwitch, bool BypassThrottle) EvaluateSwitch(

@@ -68,14 +68,14 @@ public sealed class GameHistorySessionTests
         int generation = history.Generation;
         string previousSignature = history.CacheSignature;
 
-        ChessPosition afterThree = Apply(Apply(afterOne, "e7e5"), "g1f3");
-        history.Update(afterThree.ToFen());
+        ChessPosition afterFour = Apply(Apply(Apply(afterOne, "e7e5"), "g1f3"), "b8c6");
+        history.Update(afterFour.ToFen());
 
         Assert.Equal(generation + 1, history.Generation);
         Assert.Empty(history.Moves);
-        Assert.Equal(afterThree.ToFen(), history.Current!.ToFen());
-        Assert.Equal(1, history.GetOccurrenceCount(afterThree));
-        Assert.Equal($"position fen {afterThree.ToFen()}", history.BuildPositionCommand(afterThree.ToFen()));
+        Assert.Equal(afterFour.ToFen(), history.Current!.ToFen());
+        Assert.Equal(1, history.GetOccurrenceCount(afterFour));
+        Assert.Equal($"position fen {afterFour.ToFen()}", history.BuildPositionCommand(afterFour.ToFen()));
         Assert.NotEqual(previousSignature, history.CacheSignature);
     }
 
